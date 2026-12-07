@@ -1,0 +1,536 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Sub2API OpenAI OAuth 本地登录助手</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%23ee8b58'/%3E%3Cstop offset='1' stop-color='%23b84c20'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='8' fill='url(%23g)'/%3E%3Cpath d='M16 5L8 9v6c0 5.5 3.4 9.7 8 11 4.6-1.3 8-5.5 8-11V9l-8-4z' fill='none' stroke='%23fff' stroke-width='2.2' stroke-linejoin='round'/%3E%3Cpath d='M12.5 16.2l2.3 2.3 4.8-5.2' fill='none' stroke='%23fff' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="bg-glow" aria-hidden="true"></div>
+
+  <div class="page-shell">
+    <!-- 顶部栏 -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-logo" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 2L4 6v6c0 5.5 3.4 9.7 8 11 4.6-1.3 8-5.5 8-11V6l-8-4z"/>
+            <path d="M9.5 12.2l1.8 1.8 3.6-4"/>
+          </svg>
+        </div>
+        <div>
+          <div class="brand-title-row">
+            <h1>Sub2API OpenAI OAuth 本地登录助手</h1>
+            <span class="version-tag mono">127.0.0.1:8787</span>
+          </div>
+          <p class="subtitle">无后台自动扫描 · 独立隔离 Chrome 窗口 · 人机验证/工作区手动确认 · 回调自动回写中转站</p>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <span class="pill pill-neutral conn-pill" id="conn-status-pill">
+          <span class="status-dot"></span>
+          <span class="conn-text">未测试连接</span>
+        </span>
+      </div>
+    </header>
+
+    <!-- 顶部概览指标条 -->
+    <section class="stats-strip" aria-label="账号概览">
+      <div class="stat-tile">
+        <span class="stat-label">本地账号</span>
+        <span class="stat-value mono" id="stat-total">0</span>
+      </div>
+      <div class="stat-tile">
+        <span class="stat-label">已配 2FA</span>
+        <span class="stat-value mono stat-accent" id="stat-totp">0</span>
+      </div>
+      <div class="stat-tile">
+        <span class="stat-label">最近成功</span>
+        <span class="stat-value mono stat-success" id="stat-success">0</span>
+      </div>
+      <div class="stat-tile">
+        <span class="stat-label">最近失败</span>
+        <span class="stat-value mono stat-danger" id="stat-failed">0</span>
+      </div>
+    </section>
+
+    <!-- 中转站连接配置 -->
+    <details class="card config-card" id="config-details" open>
+      <summary class="card-summary">
+        <div class="summary-left">
+          <svg class="chevron-icon" viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M6 8l4 4 4-4"/>
+          </svg>
+          <span class="card-title">中转站连接与默认配置</span>
+          <span class="summary-preview mono" id="cfg-summary-preview">未配置地址</span>
+        </div>
+        <span class="hint-text">仅保存在本机 data/state.json（0600 权限）</span>
+      </summary>
+
+      <div class="card-body">
+        <div class="section-caption">基础连接</div>
+        <div class="grid-3">
+          <label class="field">
+            <span>Sub2API 地址</span>
+            <input type="url" id="cfg-base-url" placeholder="例如 https://sub2api.example.com" />
+          </label>
+          <label class="field">
+            <span>鉴权方式</span>
+            <select id="cfg-auth-mode">
+              <option value="api_key">Admin API Key (x-api-key)</option>
+              <option value="bearer">管理员 JWT (Bearer Token)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>管理员密钥 / Token</span>
+            <div class="input-row">
+              <input type="password" id="cfg-api-key" placeholder="粘贴管理员 API Key 或 JWT" />
+              <button type="button" class="btn btn-ghost btn-sm" id="toggle-key-vis">显示</button>
+            </div>
+          </label>
+        </div>
+
+        <div class="section-divider"></div>
+        <div class="section-caption">默认入库与代理策略</div>
+        <div class="grid-4">
+          <label class="field">
+            <span>默认并发 (新建账号)</span>
+            <input type="number" id="cfg-concurrency" min="0" max="1000" value="3" />
+          </label>
+          <label class="field">
+            <span>默认优先级 (新建账号)</span>
+            <input type="number" id="cfg-priority" min="0" max="10000" value="50" />
+          </label>
+          <label class="field">
+            <span>默认出站代理 (Sub2API Proxy)</span>
+            <select id="cfg-default-proxy">
+              <option value="">不使用 / 保持原样</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>本地浏览器代理 (可选)</span>
+            <input type="text" id="cfg-browser-proxy" placeholder="http://127.0.0.1:7890" />
+          </label>
+        </div>
+
+        <div class="group-picker-row mt-12">
+          <div class="group-picker-chips">
+            <span class="field-label">默认分组（点击右侧「测试连接」自动拉取）</span>
+            <div class="group-chips" id="cfg-group-chips">
+              <span class="muted">尚未加载分组，也可直接在右侧填分组 ID</span>
+            </div>
+          </div>
+          <label class="field group-manual-field">
+            <span>手动填分组 ID（逗号分隔）</span>
+            <input type="text" id="cfg-group-ids-raw" placeholder="如 1,2" />
+          </label>
+        </div>
+
+        <div class="switches-grid mt-14">
+          <label class="switch-card">
+            <input type="checkbox" id="cfg-auto-fill" checked />
+            <span class="switch-track" aria-hidden="true"></span>
+            <span class="switch-text">
+              <strong>自动填写邮箱 / 密码 / 2FA</strong>
+              <small>遇到人机验证、邮箱验证码或工作区选择时自动暂停由你手动处理</small>
+            </span>
+          </label>
+          <label class="switch-card">
+            <input type="checkbox" id="cfg-enable-sched" checked />
+            <span class="switch-track" aria-hidden="true"></span>
+            <span class="switch-text">
+              <strong>重登后自动开启调度</strong>
+              <small>回写新 OAuth 凭据后自动调用 schedulable = true 恢复分发</small>
+            </span>
+          </label>
+        </div>
+
+        <div class="actions-row mt-14">
+          <button type="button" class="btn btn-secondary" id="btn-save-config">
+            <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15.5 17H4.5A1.5 1.5 0 013 15.5v-11A1.5 1.5 0 014.5 3h8.4L17 7.1v8.4A1.5 1.5 0 0115.5 17z"/><path d="M13 17v-5H7v5M7 3v4h5"/></svg>
+            保存配置
+          </button>
+          <button type="button" class="btn btn-primary" id="btn-test-conn">
+            <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2L4 12h6l-1 6 9-10h-6l1-6z"/></svg>
+            测试连接并加载分组/代理
+          </button>
+          <span class="inline-msg" id="cfg-msg"></span>
+        </div>
+      </div>
+    </details>
+
+    <div class="main-grid">
+      <!-- 左侧：录入 + 账号队列 -->
+      <div class="left-col">
+        <!-- 添加账号卡片 -->
+        <section class="card">
+          <div class="card-header">
+            <div class="header-title-group">
+              <span class="card-icon" aria-hidden="true">
+                <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 4v12M4 10h12"/></svg>
+              </span>
+              <span class="card-title">录入 OpenAI 账号</span>
+            </div>
+            <div class="segmented-tabs" role="tablist">
+              <button type="button" class="tab-btn active" data-tab="single" role="tab">单个添加</button>
+              <button type="button" class="tab-btn" data-tab="batch" role="tab">批量粘贴</button>
+            </div>
+          </div>
+
+          <div class="card-body">
+            <!-- 单个添加 -->
+            <form id="single-form" class="tab-panel active">
+              <div class="grid-2">
+                <label class="field">
+                  <span>OpenAI 邮箱 <em>*</em></span>
+                  <input type="email" id="add-email" required placeholder="user@gmail.com" />
+                </label>
+                <label class="field">
+                  <span>登录密码 <em>*</em></span>
+                  <div class="input-row">
+                    <input type="password" id="add-password" required placeholder="账号密码" />
+                    <button type="button" class="btn btn-ghost btn-sm toggle-pwd-btn" data-target="add-password">显示</button>
+                  </div>
+                </label>
+              </div>
+              <div class="grid-3 mt-10">
+                <label class="field">
+                  <span>2FA 密钥 (Base32 / otpauth://)</span>
+                  <input type="text" id="add-totp" class="mono" placeholder="JBSWY3DPEHPK3PXP" />
+                </label>
+                <label class="field">
+                  <span>写入模式</span>
+                  <select id="add-mode">
+                    <option value="smart">智能匹配（有则重登 / 无则新建）</option>
+                    <option value="reauth">重登现有账号</option>
+                    <option value="create">强制新建账号</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>目标 Sub2API 账号 ID</span>
+                  <input type="number" id="add-target-id" min="1" placeholder="可选，如 73" list="sub2api-accounts-datalist" />
+                </label>
+              </div>
+
+              <details class="sub-collapse mt-10">
+                <summary>更多可选参数（显示名称 / 单独代理）</summary>
+                <div class="grid-3 mt-10">
+                  <label class="field">
+                    <span>显示名称 (新建时用)</span>
+                    <input type="text" id="add-display-name" placeholder="留空默认用邮箱" />
+                  </label>
+                  <label class="field">
+                    <span>单独本地 Chrome 代理</span>
+                    <input type="text" id="add-browser-proxy" placeholder="留空用全局代理" />
+                  </label>
+                  <label class="field">
+                    <span>指定 Sub2API 出站代理</span>
+                    <select id="add-sub2api-proxy">
+                      <option value="">跟随默认设置</option>
+                    </select>
+                  </label>
+                </div>
+              </details>
+
+              <div class="actions-row mt-12">
+                <button type="submit" class="btn btn-primary">
+                  <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 4v12M4 10h12"/></svg>
+                  添加到本地队列
+                </button>
+                <span class="inline-msg" id="add-msg"></span>
+              </div>
+            </form>
+
+            <!-- 批量导入 -->
+            <form id="batch-form" class="tab-panel">
+              <div class="batch-label-row">
+                <span class="field-label">每行一个账号，支持 <code>邮箱----密码----2FA密钥</code>（第 4 列可选填数字账号 ID 或代理地址）</span>
+                <span class="line-counter mono" id="batch-line-count">0 行</span>
+              </div>
+              <textarea id="batch-text" class="mono mt-6" rows="5" placeholder="user@example.com----MyPass123----JBSWY3DPEHPK3PXP----73&#10;another@gmail.com----Pass456----ABCD EFGH IJKL MNOP"></textarea>
+              <div class="grid-3 mt-10">
+                <label class="field">
+                  <span>批量写入模式</span>
+                  <select id="batch-mode">
+                    <option value="smart">智能匹配（有则重登 / 无则新建）</option>
+                    <option value="reauth">重登现有账号</option>
+                    <option value="create">强制新建账号</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>批量 Sub2API 出站代理</span>
+                  <select id="batch-sub2api-proxy">
+                    <option value="">跟随默认设置</option>
+                  </select>
+                </label>
+                <div class="field align-end">
+                  <button type="submit" class="btn btn-primary full-width">解析并批量导入</button>
+                </div>
+              </div>
+              <div class="inline-msg mt-8" id="batch-msg"></div>
+            </form>
+          </div>
+        </section>
+
+        <!-- 本地账号列表 -->
+        <section class="card mt-16">
+          <div class="card-header queue-header">
+            <div class="header-title-group">
+              <span class="card-title">本地账号队列</span>
+              <span class="badge-count mono" id="accounts-count">0</span>
+            </div>
+            <div class="toolbar">
+              <div class="search-box">
+                <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="9" r="5.5"/><path d="M13.5 13.5L17 17"/></svg>
+                <input type="text" id="queue-search" placeholder="筛选邮箱 / ID..." />
+              </div>
+              <button type="button" class="btn btn-primary btn-sm" id="btn-batch-run" disabled>
+                <svg viewBox="0 0 20 20" width="13" height="13" fill="currentColor"><path d="M6 4l10 6-10 6V4z"/></svg>
+                <span id="batch-run-label">批量登入选中</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="filter-bar">
+            <div class="filter-pills" id="status-filter-pills">
+              <button type="button" class="filter-pill active" data-filter="all">全部</button>
+              <button type="button" class="filter-pill" data-filter="idle">未运行</button>
+              <button type="button" class="filter-pill" data-filter="success">成功</button>
+              <button type="button" class="filter-pill" data-filter="error">失败</button>
+            </div>
+            <span class="hint-text" id="selected-hint">未勾选账号</span>
+          </div>
+
+          <div class="table-wrap">
+            <table class="acct-table">
+              <thead>
+                <tr>
+                  <th class="col-check"><input type="checkbox" class="styled-cb" id="select-all" /></th>
+                  <th>账号与策略</th>
+                  <th>实时 2FA</th>
+                  <th>执行结果</th>
+                  <th class="col-actions">操作</th>
+                </tr>
+              </thead>
+              <tbody id="accounts-tbody">
+                <tr>
+                  <td colspan="5" class="empty-cell">
+                    <div class="empty-state">
+                      <svg viewBox="0 0 48 48" width="40" height="40" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                        <rect x="8" y="10" width="32" height="28" rx="6"/>
+                        <path d="M16 20h16M16 27h10"/>
+                      </svg>
+                      <p>暂无本地账号</p>
+                      <small>在上方单个添加或批量粘贴导入，即可一键拉起隔离窗口登入中转站</small>
+                    </div>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+
+      <!-- 右侧：实时登入控制台 -->
+      <div class="right-col">
+        <section class="card console-card">
+          <div class="card-header">
+            <div class="header-title-group">
+              <span class="card-icon card-icon-console" aria-hidden="true">
+                <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6l4 4-4 4M10 14h6"/></svg>
+              </span>
+              <span class="card-title">实时登入控制台</span>
+            </div>
+            <span class="pill pill-neutral" id="job-step-pill">空闲</span>
+          </div>
+
+          <div class="card-body">
+            <!-- 4 步流程可视化 Stepper -->
+            <div class="stepper" id="job-stepper">
+              <div class="step-node" data-step="1">
+                <span class="step-dot">1</span>
+                <span class="step-label">申请授权</span>
+              </div>
+              <div class="step-line"></div>
+              <div class="step-node" data-step="2">
+                <span class="step-dot">2</span>
+                <span class="step-label">浏览器登录</span>
+              </div>
+              <div class="step-line"></div>
+              <div class="step-node" data-step="3">
+                <span class="step-dot">3</span>
+                <span class="step-label">回写中转</span>
+              </div>
+              <div class="step-line"></div>
+              <div class="step-node" data-step="4">
+                <span class="step-dot">4</span>
+                <span class="step-label">完成</span>
+              </div>
+            </div>
+
+            <!-- 队列进度 -->
+            <div class="progress-panel mt-12">
+              <div class="progress-bar-row">
+                <span id="job-progress-text">等待启动任务</span>
+                <span class="mono" id="job-stats-text"></span>
+              </div>
+              <div class="queue-meter">
+                <div class="queue-meter-fill" id="job-progress-bar"></div>
+              </div>
+            </div>
+
+            <!-- 人工操作提示条 -->
+            <div class="waiting-banner hidden mt-12" id="waiting-banner">
+              <div class="waiting-icon" aria-hidden="true">
+                <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3L2.5 16.5h15L10 3z"/><path d="M10 8v4M10 14.5h.01"/></svg>
+              </div>
+              <div>
+                <div class="waiting-title">需要你在 Chrome 窗口中手动完成</div>
+                <div class="waiting-reason" id="waiting-reason"></div>
+              </div>
+            </div>
+
+            <!-- 当前账号快捷复制区 -->
+            <div class="helper-box hidden mt-12" id="helper-box">
+              <div class="helper-head">当前正在处理的凭据</div>
+              <div class="helper-row">
+                <span class="helper-label">登录邮箱</span>
+                <div class="helper-val-group">
+                  <code id="helper-email"></code>
+                  <button type="button" class="btn btn-ghost btn-xs" id="btn-copy-email">复制</button>
+                </div>
+              </div>
+              <div class="helper-row">
+                <span class="helper-label">登录密码</span>
+                <div class="helper-val-group">
+                  <code id="helper-password-mask">••••••••••</code>
+                  <button type="button" class="btn btn-ghost btn-xs" id="btn-copy-password">复制密码</button>
+                </div>
+              </div>
+              <div class="totp-spotlight" id="helper-totp-spotlight">
+                <div class="totp-top">
+                  <span>实时 2FA 动态验证码</span>
+                  <span class="mono" id="helper-totp-remain">--s</span>
+                </div>
+                <div class="totp-code-row">
+                  <span class="totp-big-code mono" id="helper-totp-code">------</span>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-totp">复制验证码</button>
+                </div>
+                <div class="totp-meter">
+                  <div class="totp-meter-fill" id="helper-totp-bar"></div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 控制操作 & 手动回调兜底 -->
+            <div class="console-controls mt-12">
+              <div class="actions-row">
+                <button type="button" class="btn btn-danger btn-sm hidden" id="btn-cancel-job">
+                  <svg viewBox="0 0 20 20" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 5l10 10M15 5L5 15"/></svg>
+                  取消当前任务
+                </button>
+                <span class="inline-msg" id="job-msg"></span>
+              </div>
+
+              <details class="sub-collapse mt-10" id="manual-callback-details">
+                <summary>手动回调 URL 兜底（自动拦截异常时展开）</summary>
+                <div class="mt-8">
+                  <div class="input-row">
+                    <input type="text" id="manual-callback-url" class="mono" placeholder="http://localhost:1455/auth/callback?code=...&state=..." />
+                    <button type="button" class="btn btn-secondary btn-sm" id="btn-submit-callback">提交回调</button>
+                  </div>
+                </div>
+              </details>
+            </div>
+
+            <!-- 实时运行日志 -->
+            <div class="log-panel mt-14">
+              <div class="log-panel-head">
+                <span class="field-label">运行日志</span>
+                <button type="button" class="btn btn-ghost btn-xs" id="btn-copy-logs">复制日志</button>
+              </div>
+              <div class="log-box mono" id="job-logs">
+                <div class="log-empty">尚未运行任务。点击左侧任意账号的「登入」开始。</div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+    </div>
+  </div>
+
+  <!-- 编辑账号弹窗 -->
+  <div class="modal-backdrop hidden" id="edit-modal">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="edit-modal-title">
+      <div class="modal-header">
+        <h3 id="edit-modal-title">编辑账号信息</h3>
+        <button type="button" class="icon-close-btn" id="edit-close" aria-label="关闭">
+          <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 5l10 10M15 5L5 15"/></svg>
+        </button>
+      </div>
+      <form id="edit-form" class="modal-body">
+        <input type="hidden" id="edit-id" />
+        <label class="field">
+          <span>OpenAI 邮箱</span>
+          <input type="email" id="edit-email" required />
+        </label>
+        <label class="field mt-10">
+          <span>登录密码</span>
+          <div class="input-row">
+            <input type="password" id="edit-password" required />
+            <button type="button" class="btn btn-ghost btn-sm toggle-pwd-btn" data-target="edit-password">显示</button>
+          </div>
+        </label>
+        <label class="field mt-10">
+          <span>2FA 密钥</span>
+          <input type="text" id="edit-totp" class="mono" placeholder="留空表示无 2FA" />
+        </label>
+        <div class="grid-2 mt-10">
+          <label class="field">
+            <span>写入模式</span>
+            <select id="edit-mode">
+              <option value="smart">智能匹配</option>
+              <option value="reauth">重登现有账号</option>
+              <option value="create">强制新建账号</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>指定 Sub2API 账号 ID</span>
+            <input type="number" id="edit-target-id" min="1" placeholder="可选，如 73" list="sub2api-accounts-datalist" />
+          </label>
+        </div>
+        <div class="grid-2 mt-10">
+          <label class="field">
+            <span>显示名称</span>
+            <input type="text" id="edit-display-name" placeholder="可选" />
+          </label>
+          <label class="field">
+            <span>本地 Chrome 代理</span>
+            <input type="text" id="edit-browser-proxy" placeholder="可选" />
+          </label>
+        </div>
+        <label class="field mt-10">
+          <span>Sub2API 出站代理</span>
+          <select id="edit-sub2api-proxy">
+            <option value="">跟随默认设置</option>
+          </select>
+        </label>
+        <div class="actions-row mt-16">
+          <button type="submit" class="btn btn-primary">保存修改</button>
+          <button type="button" class="btn btn-ghost" id="edit-cancel">取消</button>
+          <span class="inline-msg" id="edit-msg"></span>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 浮动 Toast 提示容器 -->
+  <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
+
+  <datalist id="sub2api-accounts-datalist"></datalist>
+  <script src="/static/app.js"></script>
+</body>
+</html>
