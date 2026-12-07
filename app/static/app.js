@@ -141,6 +141,7 @@ function renderConfig(cfg) {
   $("cfg-priority").value = cfg.default_priority ?? 50;
   $("cfg-browser-proxy").value = cfg.local_browser_proxy || "";
   $("cfg-auto-fill").checked = cfg.auto_fill_credentials !== false;
+  $("cfg-auto-confirm-consent").checked = cfg.auto_confirm_workspace_consent !== false;
   $("cfg-enable-sched").checked = cfg.enable_schedulable_after_reauth !== false;
   $("cfg-group-ids-raw").value = (cfg.default_group_ids || []).join(",");
 
@@ -536,6 +537,7 @@ function buildConfigPayload() {
     default_priority: parseInt($("cfg-priority").value, 10) || 0,
     enable_schedulable_after_reauth: $("cfg-enable-sched").checked,
     auto_fill_credentials: $("cfg-auto-fill").checked,
+    auto_confirm_workspace_consent: $("cfg-auto-confirm-consent").checked,
     local_browser_proxy: $("cfg-browser-proxy").value.trim(),
   };
 }

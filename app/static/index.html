@@ -25,7 +25,7 @@
             <h1>Sub2API OpenAI OAuth 本地登录助手</h1>
             <span class="version-tag mono">127.0.0.1:8787</span>
           </div>
-          <p class="subtitle">无后台自动扫描 · 独立隔离 Chrome 窗口 · 人机验证/工作区手动确认 · 回调自动回写中转站</p>
+          <p class="subtitle">无后台自动扫描 · 独立隔离 Chrome 窗口 · 支持自动确认默认工作区 · 回调自动回写中转站</p>
         </div>
       </div>
 
@@ -135,7 +135,15 @@
             <span class="switch-track" aria-hidden="true"></span>
             <span class="switch-text">
               <strong>自动填写邮箱 / 密码 / 2FA</strong>
-              <small>遇到人机验证、邮箱验证码或工作区选择时自动暂停由你手动处理</small>
+              <small>遇到人机验证或邮箱验证码时自动暂停由你手动处理</small>
+            </span>
+          </label>
+          <label class="switch-card">
+            <input type="checkbox" id="cfg-auto-confirm-consent" checked />
+            <span class="switch-track" aria-hidden="true"></span>
+            <span class="switch-text">
+              <strong>自动确认默认工作区与授权</strong>
+              <small>保持默认选中的工作区（如 Business），自动点击「继续 / Continue」</small>
             </span>
           </label>
           <label class="switch-card">

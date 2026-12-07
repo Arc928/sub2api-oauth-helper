@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 from datetime import datetime
+import re
 from typing import Any, Optional
 from urllib.parse import parse_qs, urlparse
 
@@ -93,16 +94,143 @@ _TOTP_TEXT_MARKERS = (
     "动态验证码",
 )
 
+_WORKSPACE_CONSENT_URL_MARKERS = (
+    "/consent",
+    "/workspace",
+    "select-workspace",
+    "choose-workspace",
+)
+
+_NON_CONSENT_URL_MARKERS = (
+    "/log-in",
+    "/login",
+    "/sign-up",
+    "/signup",
+    "/create-account",
+    "/reset-password",
+    "/email-verification",
+    "/mfa",
+    "/challenge",
+    "/about-you",
+    "/error",
+)
+
+_LOGIN_FORM_GUARD_MARKERS = (
+    "log in or sign up",
+    "create an account",
+    "don't have an account",
+    "forgot password",
+    "enter your password",
+    "登录或注册",
+    "创建账户",
+    "没有账户",
+    "忘记密码",
+    "输入密码",
+)
+
+_CONSENT_ERROR_MARKERS = (
+    "something went wrong",
+    "an error occurred",
+    "access denied",
+    "policy_denied",
+    "try again",
+    "出了点问题",
+    "发生错误",
+    "请重试",
+    "拒绝访问",
+    "无权访问",
+)
+
 _WORKSPACE_CONSENT_MARKERS = (
     "choose a workspace",
+    "choose workspace",
     "select a workspace",
     "select workspace",
+    "which workspace",
+    "pick a workspace",
     "would like to access",
+    "grant access",
+    "allow access",
     "authorize",
+    "sign in to codex",
+    "continue to codex",
+    "use chatgpt to sign in",
+    "sign in with chatgpt",
+    "使用 chatgpt 登录",
+    "使用 chatgpt 登入",
+    "通过 chatgpt 登录",
+    "登录到 codex",
+    "登录 codex",
     "选择工作区",
+    "选择一个工作区",
+    "选择要使用的工作区",
+    "選擇工作區",
+    "選擇一個工作區",
     "工作空间",
+    "工作空間",
+    "默认工作区",
     "授权访问",
+    "授權存取",
+    "授予权限",
+    "授予權限",
+    "允许访问",
+    "请求访问",
 )
+
+_CONFIRM_BUTTON_TEXT_RE = re.compile(
+    r"^(?:"
+    r"continue|continue to .+|"
+    r"authorize|allow|allow access|grant access|confirm|"
+    r"继续|繼續|继续授权|繼續授權|授权并继续|授權並繼續|继续前往.+|"
+    r"授权|授權|允许|允許|确认|確認"
+    r")$",
+    re.IGNORECASE,
+)
+
+_NON_SUBMIT_BUTTON_ROLES = frozenset({"radio", "option", "tab", "menuitem", "checkbox", "switch"})
+_MAX_AUTO_CONFIRM_CLICKS = 3
+_MAX_AUTO_CONFIRM_ERRORS = 3
+
+
+def is_confirm_button_text(text: str) -> bool:
+    """Return True only for exact primary continue/authorize button labels."""
+    normalized = " ".join((text or "").split())
+    if not normalized:
+        return False
+    return bool(_CONFIRM_BUTTON_TEXT_RE.fullmatch(normalized))
+
+
+def is_workspace_or_consent_page(url: str, body_text: str) -> bool:
+    """Return True when the current URL/body looks like an OAuth workspace or consent screen."""
+    parsed = urlparse(url or "")
+    path = (parsed.path or "").lower()
+    text = (body_text or "").lower()
+
+    if any(marker in path for marker in _NON_CONSENT_URL_MARKERS):
+        return False
+    if any(marker in text for marker in _LOGIN_FORM_GUARD_MARKERS):
+        return False
+    if any(marker in path for marker in _WORKSPACE_CONSENT_URL_MARKERS):
+        return True
+    return any(marker in text for marker in _WORKSPACE_CONSENT_MARKERS)
+
+
+def _page_confirm_fingerprint(url: str, body_text: str) -> tuple[str, str]:
+    parsed = urlparse(url or "")
+    route_key = f"{parsed.netloc.lower()}{parsed.path.lower()}"
+    text_key = " ".join((body_text or "").lower().split())[:400]
+    return route_key, text_key
+
+
+def _is_same_confirm_screen(prev: tuple[str, str], curr: tuple[str, str]) -> bool:
+    """Treat identical screens or same-route screens with appended inline text as unchanged."""
+    if prev == curr:
+        return True
+    prev_route, prev_text = prev
+    curr_route, curr_text = curr
+    if prev_route == curr_route and len(prev_text) >= 12:
+        return curr_text.startswith(prev_text[:120])
+    return False
 
 
 def parse_callback_url(raw_input: str) -> tuple[str, str]:
@@ -421,6 +549,7 @@ class OAuthJobManager:
                     page=page,
                     entry=entry,
                     auto_fill=config.auto_fill_credentials,
+                    auto_confirm_consent=config.auto_confirm_workspace_consent,
                     callback_future=callback_future,
                 )
             finally:
@@ -520,13 +649,63 @@ class OAuthJobManager:
         return None
 
     @staticmethod
-    async def _click_submit(page: Page) -> None:
-        submit = await OAuthJobManager._first_visible(
-            page,
-            'button[type="submit"], button:has-text("Continue"), button:has-text("继续")',
+    async def _find_confirm_button(
+        page: Page,
+        *,
+        allow_generic_submit: bool = False,
+    ) -> Optional[tuple[Any, str]]:
+        """Find a visible, enabled primary confirmation/submit button."""
+        selectors = (
+            'button[type="submit"], input[type="submit"]',
+            'button, [role="button"]',
         )
-        if submit is not None:
-            await submit.click(timeout=5000)
+        generic_submit: Optional[tuple[Any, str]] = None
+        for sel_idx, selector in enumerate(selectors):
+            locator = page.locator(selector)
+            try:
+                count = await locator.count()
+            except Exception:
+                continue
+            for idx in range(min(count, 30)):
+                item = locator.nth(idx)
+                try:
+                    if not await item.is_visible():
+                        continue
+                    if not await item.is_enabled():
+                        continue
+                    if (await item.get_attribute("aria-disabled") or "").lower() == "true":
+                        continue
+                    role = (await item.get_attribute("role") or "").strip().lower()
+                    if role in _NON_SUBMIT_BUTTON_ROLES:
+                        continue
+                    raw_text = (await item.inner_text(timeout=500)).strip()
+                    if not raw_text:
+                        raw_text = ((await item.get_attribute("value")) or "").strip()
+                    label = " ".join(raw_text.split())
+                except Exception:
+                    continue
+                if is_confirm_button_text(label):
+                    return item, label
+                if sel_idx == 0 and allow_generic_submit and generic_submit is None:
+                    generic_submit = (item, label or "submit")
+        return generic_submit
+
+    @staticmethod
+    async def _click_submit(
+        page: Page,
+        *,
+        retries: int = 3,
+        retry_delay: float = 0.25,
+    ) -> bool:
+        for attempt in range(max(1, retries)):
+            found = await OAuthJobManager._find_confirm_button(page, allow_generic_submit=True)
+            if found is not None:
+                submit, _ = found
+                await submit.click(timeout=5000)
+                return True
+            if attempt + 1 < retries:
+                await asyncio.sleep(retry_delay)
+        return False
 
     async def _wait_and_assist_login(
         self,
@@ -534,13 +713,23 @@ class OAuthJobManager:
         page: Page,
         entry: AccountEntry,
         auto_fill: bool,
+        auto_confirm_consent: bool = True,
         callback_future: asyncio.Future[str],
+        poll_interval: float = 1.0,
+        confirm_grace_seconds: float = 3.5,
     ) -> str:
         email_filled = False
         password_filled = False
         totp_filled = False
+        clicked_confirm_pages: list[tuple[str, str]] = []
+        last_confirm_click_at = 0.0
+        confirm_error_count = 0
+        missing_confirm_fp: Optional[tuple[str, str]] = None
+        missing_confirm_ticks = 0
         last_reason = ""
         deadline = asyncio.get_running_loop().time() + 300.0
+        post_click_delay = max(poll_interval, min(1.2, poll_interval * 1.2))
+        submit_retry_delay = min(0.25, poll_interval)
 
         def set_waiting(reason: str) -> None:
             nonlocal last_reason
@@ -566,12 +755,12 @@ class OAuthJobManager:
             # Compliance rule: NEVER touch or automate any human verification / CAPTCHA / Turnstile.
             if await self._has_human_verification(page):
                 set_waiting("检测到人机验证，请在弹出的 Chrome 窗口中手动完成")
-                await asyncio.sleep(1.0)
+                await asyncio.sleep(poll_interval)
                 continue
 
-            if not auto_fill:
-                set_waiting("已关闭自动填写，请在弹出的 Chrome 窗口中完成登录")
-                await asyncio.sleep(1.0)
+            if not auto_fill and not auto_confirm_consent:
+                set_waiting("已关闭自动填写与自动授权，请在弹出的 Chrome 窗口中完成登录")
+                await asyncio.sleep(poll_interval)
                 continue
 
             try:
@@ -582,7 +771,7 @@ class OAuthJobManager:
             # Never paste TOTP into an email verification input.
             if any(marker in body_text for marker in _EMAIL_OTP_MARKERS):
                 set_waiting("检测到邮箱验证码，请在浏览器中手动输入邮箱收到的验证码")
-                await asyncio.sleep(1.0)
+                await asyncio.sleep(poll_interval)
                 continue
 
             # Check standard password input first if visible
@@ -591,6 +780,10 @@ class OAuthJobManager:
                 'input[type="password"], input[name="password"], input[autocomplete="current-password"]',
             )
             if pwd_input is not None:
+                if not auto_fill:
+                    set_waiting("已关闭自动填写，请在弹出的 Chrome 窗口中完成登录")
+                    await asyncio.sleep(poll_interval)
+                    continue
                 if not password_filled:
                     try:
                         cur_val = await pwd_input.input_value()
@@ -601,13 +794,15 @@ class OAuthJobManager:
                         self._state.waiting_reason = ""
                         await pwd_input.fill(entry.password)
                         password_filled = True
-                        self._log(f"[{entry.email}] 已自动填入密码并提交")
-                        await self._click_submit(page)
-                        await asyncio.sleep(1.2)
+                        if await self._click_submit(page, retry_delay=submit_retry_delay):
+                            self._log(f"[{entry.email}] 已自动填入密码并提交")
+                        else:
+                            self._log(f"[{entry.email}] 已自动填入密码，未找到可点击的提交按钮")
+                        await asyncio.sleep(post_click_delay)
                         continue
                 else:
                     set_waiting("已提交密码，如需进一步确认请在浏览器中手动处理")
-                    await asyncio.sleep(1.0)
+                    await asyncio.sleep(poll_interval)
                     continue
 
             # Check standard email/username input
@@ -616,6 +811,10 @@ class OAuthJobManager:
                 'input[type="email"], input[name="email"], input[name="username"], input[autocomplete="username"]',
             )
             if email_input is not None:
+                if not auto_fill:
+                    set_waiting("已关闭自动填写，请在弹出的 Chrome 窗口中完成登录")
+                    await asyncio.sleep(poll_interval)
+                    continue
                 if not email_filled:
                     try:
                         cur_val = await email_input.input_value()
@@ -626,13 +825,15 @@ class OAuthJobManager:
                         self._state.waiting_reason = ""
                         await email_input.fill(entry.email)
                         email_filled = True
-                        self._log(f"[{entry.email}] 已自动填入邮箱并提交")
-                        await self._click_submit(page)
-                        await asyncio.sleep(1.2)
+                        if await self._click_submit(page, retry_delay=submit_retry_delay):
+                            self._log(f"[{entry.email}] 已自动填入邮箱并提交")
+                        else:
+                            self._log(f"[{entry.email}] 已自动填入邮箱，未找到可点击的提交按钮")
+                        await asyncio.sleep(post_click_delay)
                         continue
                 else:
                     set_waiting("已提交邮箱，如需手动处理请在浏览器中操作")
-                    await asyncio.sleep(1.0)
+                    await asyncio.sleep(poll_interval)
                     continue
 
             # Check Authenticator TOTP input (strictly only when page mentions 2FA/authenticator)
@@ -641,9 +842,13 @@ class OAuthJobManager:
                 'input[autocomplete="one-time-code"], input[name="code"], input[inputmode="numeric"]',
             )
             if otp_input is not None and any(m in body_text for m in _TOTP_TEXT_MARKERS):
+                if not auto_fill:
+                    set_waiting("已关闭自动填写，请在弹出的 Chrome 窗口中完成登录")
+                    await asyncio.sleep(poll_interval)
+                    continue
                 if not entry.totp_secret:
                     set_waiting("需要 2FA 验证码，但该账号未填写 2FA 密钥，请在浏览器中手动输入")
-                    await asyncio.sleep(1.0)
+                    await asyncio.sleep(poll_interval)
                     continue
                 if not totp_filled:
                     try:
@@ -660,21 +865,86 @@ class OAuthJobManager:
                         self._state.waiting_reason = ""
                         await otp_input.fill(totp_info["code"])
                         totp_filled = True
-                        self._log(f"[{entry.email}] 已自动填入 2FA 验证码 ({totp_info['code']}) 并提交")
-                        await self._click_submit(page)
-                        await asyncio.sleep(1.2)
+                        if await self._click_submit(page, retry_delay=submit_retry_delay):
+                            self._log(f"[{entry.email}] 已自动填入 2FA 验证码 ({totp_info['code']}) 并提交")
+                        else:
+                            self._log(f"[{entry.email}] 已自动填入 2FA 验证码 ({totp_info['code']})，未找到可点击的提交按钮")
+                        await asyncio.sleep(post_click_delay)
                         continue
                 else:
                     set_waiting("已填入 2FA 验证码，如未自动跳转请在浏览器中确认")
-                    await asyncio.sleep(1.0)
+                    await asyncio.sleep(poll_interval)
                     continue
 
-            # Workspace chooser or consent screen -> pause for explicit user choice
-            if any(marker in body_text for marker in _WORKSPACE_CONSENT_MARKERS):
-                set_waiting("请在浏览器中选择对应工作区（如 Business）并点击继续授权")
-                await asyncio.sleep(1.0)
+            # Do not auto-confirm while any free-text input is visible on screen
+            other_input = await self._first_visible(
+                page,
+                'input[type="text"], input[type="tel"], input[type="number"], input[inputmode="numeric"], input:not([type]), textarea',
+            )
+            current_url = getattr(page, "url", "") or ""
+
+            # Workspace chooser or OAuth consent screen (never while any text/credential input is visible)
+            has_visible_input = any(
+                inp is not None for inp in (pwd_input, email_input, otp_input, other_input)
+            )
+            if not has_visible_input and is_workspace_or_consent_page(current_url, body_text):
+                if not auto_confirm_consent:
+                    set_waiting("请在浏览器中选择对应工作区（如 Business）并点击继续授权")
+                    await asyncio.sleep(poll_interval)
+                    continue
+
+                if any(marker in body_text for marker in _CONSENT_ERROR_MARKERS):
+                    set_waiting("工作区/授权页面出现异常提示，请在浏览器中检查并手动处理")
+                    await asyncio.sleep(poll_interval)
+                    continue
+
+                fp = _page_confirm_fingerprint(current_url, body_text)
+                now = asyncio.get_running_loop().time()
+
+                if any(_is_same_confirm_screen(prev, fp) for prev in clicked_confirm_pages):
+                    if now - last_confirm_click_at >= confirm_grace_seconds:
+                        set_waiting("已按默认工作区自动点击继续，如未自动跳转请在浏览器中手动确认")
+                    await asyncio.sleep(poll_interval)
+                    continue
+
+                if len(clicked_confirm_pages) >= _MAX_AUTO_CONFIRM_CLICKS or confirm_error_count >= _MAX_AUTO_CONFIRM_ERRORS:
+                    set_waiting("已多次尝试自动点击继续授权，请在浏览器中手动确认")
+                    await asyncio.sleep(poll_interval)
+                    continue
+
+                found = await self._find_confirm_button(page, allow_generic_submit=False)
+                if found is None:
+                    if missing_confirm_fp is not None and _is_same_confirm_screen(missing_confirm_fp, fp):
+                        missing_confirm_ticks += 1
+                    else:
+                        missing_confirm_fp = fp
+                        missing_confirm_ticks = 1
+                    if missing_confirm_ticks >= 2:
+                        set_waiting("检测到工作区/授权确认页，未找到可点击的「继续」按钮，请在浏览器中手动确认")
+                    await asyncio.sleep(poll_interval)
+                    continue
+
+                missing_confirm_fp = None
+                missing_confirm_ticks = 0
+                confirm_btn, btn_label = found
+                try:
+                    self._state.step = "logging_in"
+                    self._state.waiting_reason = ""
+                    await confirm_btn.click(timeout=5000)
+                    clicked_confirm_pages.append(fp)
+                    last_confirm_click_at = asyncio.get_running_loop().time()
+                    self._log(f"[{entry.email}] 已保留默认工作区并自动点击「{btn_label}」")
+                    if callback_future.done():
+                        break
+                except Exception:
+                    if callback_future.done():
+                        break
+                    confirm_error_count += 1
+                    if confirm_error_count >= _MAX_AUTO_CONFIRM_ERRORS:
+                        set_waiting("自动点击继续授权失败，请在浏览器中手动点击继续")
+                await asyncio.sleep(post_click_delay)
                 continue
 
-            await asyncio.sleep(1.0)
+            await asyncio.sleep(poll_interval)
 
         return await callback_future

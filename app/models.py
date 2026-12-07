@@ -23,6 +23,7 @@ class Sub2APIConfig(BaseModel):
     default_priority: int = Field(default=50, ge=0, le=10000)
     enable_schedulable_after_reauth: bool = True
     auto_fill_credentials: bool = True
+    auto_confirm_workspace_consent: bool = True
     local_browser_proxy: str = ""
 
     @field_validator("base_url")

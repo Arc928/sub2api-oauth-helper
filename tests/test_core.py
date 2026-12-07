@@ -13,8 +13,14 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.main import create_app
-from app.models import AccountCreateRequest, AccountUpdateRequest, Sub2APIConfig
-from app.oauth_runner import parse_callback_url, parse_proxy_settings
+from app.models import AccountCreateRequest, AccountEntry, AccountUpdateRequest, Sub2APIConfig
+from app.oauth_runner import (
+    OAuthJobManager,
+    is_confirm_button_text,
+    is_workspace_or_consent_page,
+    parse_callback_url,
+    parse_proxy_settings,
+)
 from app.storage import StateStore
 from app.sub2api_client import Sub2APIClient, Sub2APIError
 from app.totp_utils import generate_totp, normalize_totp_secret, parse_batch_accounts
@@ -400,3 +406,304 @@ def test_fastapi_routes(tmp_path: Path) -> None:
 
     cb_res = client.post("/api/jobs/manual-callback", json={"callback_url": "http://localhost:1455/auth/callback?code=a&state=b"})
     assert cb_res.status_code == 409
+
+    assert cfg_res.json()["config"]["auto_confirm_workspace_consent"] is True
+    cfg_off = client.put(
+        "/api/config",
+        json={
+            "base_url": "https://sub2api.example.com",
+            "auth_mode": "api_key",
+            "api_key": "k1",
+            "auto_confirm_workspace_consent": False,
+        },
+    )
+    assert cfg_off.status_code == 200
+    assert cfg_off.json()["config"]["auto_confirm_workspace_consent"] is False
+
+
+class _FakeElement:
+    def __init__(
+        self,
+        *,
+        text: str = "",
+        value: str = "",
+        visible: bool = True,
+        enabled: bool = True,
+        attrs: dict[str, str] | None = None,
+        on_click: object | None = None,
+    ) -> None:
+        self.text = text
+        self.value = value
+        self.visible = visible
+        self.enabled = enabled
+        self.attrs = dict(attrs or {})
+        self.on_click = on_click
+        self.click_count = 0
+
+    async def is_visible(self) -> bool:
+        return self.visible
+
+    async def is_enabled(self) -> bool:
+        return self.enabled
+
+    async def get_attribute(self, name: str) -> str | None:
+        if name == "value" and "value" not in self.attrs:
+            return self.value or None
+        return self.attrs.get(name)
+
+    async def inner_text(self, timeout: int = 1000) -> str:
+        return self.text
+
+    async def input_value(self) -> str:
+        return self.value
+
+    async def fill(self, val: str) -> None:
+        self.value = val
+
+    async def click(self, timeout: int = 5000) -> None:
+        self.click_count += 1
+        if callable(self.on_click):
+            self.on_click()
+
+
+class _FakeLocator:
+    def __init__(self, items: list[_FakeElement]) -> None:
+        self._items = items
+
+    async def count(self) -> int:
+        return len(self._items)
+
+    def nth(self, idx: int) -> _FakeElement:
+        return self._items[idx]
+
+
+class _FakeFrame:
+    def __init__(self, url: str) -> None:
+        self.url = url
+
+
+class _FakePage:
+    def __init__(
+        self,
+        *,
+        url: str,
+        body_text: str,
+        locators: dict[str, list[_FakeElement]] | None = None,
+        frame_urls: list[str] | None = None,
+    ) -> None:
+        self.url = url
+        self.body_text = body_text
+        self.locators = dict(locators or {})
+        self.frames = [_FakeFrame(u) for u in (frame_urls or [url])]
+        self._closed = False
+
+    def is_closed(self) -> bool:
+        return self._closed
+
+    async def inner_text(self, selector: str, timeout: int = 1000) -> str:
+        if selector == "body":
+            return self.body_text
+        return ""
+
+    def locator(self, selector: str) -> _FakeLocator:
+        return _FakeLocator(self.locators.get(selector, []))
+
+
+def test_workspace_consent_helpers() -> None:
+    assert is_confirm_button_text("Continue") is True
+    assert is_confirm_button_text("  继续 \n") is True
+    assert is_confirm_button_text("繼續") is True
+    assert is_confirm_button_text("Continue to Codex") is True
+    assert is_confirm_button_text("授权并继续") is True
+    assert is_confirm_button_text("Authorize") is True
+    assert is_confirm_button_text("Continue with Google") is False
+    assert is_confirm_button_text("使用 Google 账号继续") is False
+    assert is_confirm_button_text("Accept") is False
+    assert is_confirm_button_text("Cancel") is False
+    assert is_confirm_button_text("取消") is False
+    assert is_confirm_button_text("") is False
+
+    assert is_workspace_or_consent_page(
+        "https://auth.openai.com/sign-in-with-chatgpt/codex/consent",
+        "使用 ChatGPT 登录 Codex\n继续",
+    ) is True
+    assert is_workspace_or_consent_page(
+        "https://auth.openai.com/workspace",
+        "Acme Business\nPersonal account\nContinue",
+    ) is True
+    assert is_workspace_or_consent_page(
+        "https://auth.openai.com/oauth/authorize?client_id=x",
+        "请选择要使用的工作区\nAcme Business\n个人账户\n继续",
+    ) is True
+    assert is_workspace_or_consent_page(
+        "https://auth.openai.com/log-in-or-create-account",
+        "使用 ChatGPT 登录 Codex\n登录或注册",
+    ) is False
+    assert is_workspace_or_consent_page(
+        "https://auth.openai.com/log-in/password",
+        "Enter your password\nContinue",
+    ) is False
+    assert is_workspace_or_consent_page(
+        "https://auth.openai.com/mfa",
+        "Authenticator verification code",
+    ) is False
+    assert is_workspace_or_consent_page(
+        "https://auth.openai.com/oauth/authorize?client_id=x",
+        "使用 ChatGPT 登录 Codex\n登录或注册",
+    ) is False
+
+
+def test_auto_confirm_default_workspace_and_guards(tmp_path: Path) -> None:
+    # Legacy state.json without auto_confirm_workspace_consent should default to True
+    legacy_path = tmp_path / "legacy_state.json"
+    legacy_path.write_text(json.dumps({"config": {"base_url": "https://sub2api.example.com"}, "accounts": []}), encoding="utf-8")
+    assert StateStore(legacy_path).get_config().auto_confirm_workspace_consent is True
+
+    store = StateStore(tmp_path / "state.json")
+    entry = AccountEntry(id="e1", email="biz@example.com", password="pw")
+    submit_sel = 'button[type="submit"], input[type="submit"]'
+    generic_btn_sel = 'button, [role="button"]'
+    email_sel = 'input[type="email"], input[name="email"], input[name="username"], input[autocomplete="username"]'
+    callback_url = "http://localhost:1455/auth/callback?code=ok&state=st1"
+
+    async def scenario_single_step() -> None:
+        mgr = OAuthJobManager(store)
+        fut: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+        decoy_social = _FakeElement(text="Continue with Google")
+        decoy_radio = _FakeElement(text="Continue", attrs={"role": "radio"})
+        continue_btn = _FakeElement(text="继续", on_click=lambda: fut.set_result(callback_url))
+        page = _FakePage(
+            url="https://auth.openai.com/sign-in-with-chatgpt/codex/consent",
+            body_text="使用 ChatGPT 登录 Codex\n选择工作区\nAcme Business\n个人账户\n继续",
+            locators={
+                submit_sel: [decoy_social, continue_btn],
+                generic_btn_sel: [decoy_radio, decoy_social, continue_btn],
+            },
+        )
+        res = await mgr._wait_and_assist_login(
+            page=page,  # type: ignore[arg-type]
+            entry=entry,
+            auto_fill=True,
+            auto_confirm_consent=True,
+            callback_future=fut,
+            poll_interval=0.01,
+            confirm_grace_seconds=0.02,
+        )
+        assert res == callback_url
+        assert continue_btn.click_count == 1
+        assert decoy_social.click_count == 0
+        assert decoy_radio.click_count == 0
+
+    async def scenario_two_step_workspace_then_consent() -> None:
+        mgr = OAuthJobManager(store)
+        fut: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+        step2_btn = _FakeElement(text="继续", on_click=lambda: fut.set_result(callback_url))
+
+        def go_to_step2() -> None:
+            page.url = "https://auth.openai.com/sign-in-with-chatgpt/codex/consent"
+            page.body_text = "Sign in to Codex with ChatGPT\nCodex would like to access your workspace\n继续"
+            page.locators[submit_sel] = [step2_btn]
+
+        step1_btn = _FakeElement(text="Continue", on_click=go_to_step2)
+        page = _FakePage(
+            url="https://auth.openai.com/workspace",
+            body_text="Select a workspace\nAcme Business\nPersonal account\nContinue",
+            locators={submit_sel: [step1_btn]},
+        )
+        res = await mgr._wait_and_assist_login(
+            page=page,  # type: ignore[arg-type]
+            entry=entry,
+            auto_fill=True,
+            auto_confirm_consent=True,
+            callback_future=fut,
+            poll_interval=0.01,
+            confirm_grace_seconds=0.02,
+        )
+        assert res == callback_url
+        assert step1_btn.click_count == 1
+        assert step2_btn.click_count == 1
+
+    async def scenario_no_repeat_click_when_page_unchanged() -> None:
+        mgr = OAuthJobManager(store)
+        fut: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+
+        def append_inline_hint() -> None:
+            page.body_text += "\n请确认选择"
+
+        stuck_btn = _FakeElement(text="继续", on_click=append_inline_hint)
+        page = _FakePage(
+            url="https://auth.openai.com/workspace",
+            body_text="选择工作区 Acme Business 个人账户 继续",
+            locators={submit_sel: [stuck_btn]},
+        )
+        task = asyncio.create_task(
+            mgr._wait_and_assist_login(
+                page=page,  # type: ignore[arg-type]
+                entry=entry,
+                auto_fill=True,
+                auto_confirm_consent=True,
+                callback_future=fut,
+                poll_interval=0.01,
+                confirm_grace_seconds=0.02,
+            )
+        )
+        await asyncio.sleep(0.08)
+        assert stuck_btn.click_count == 1
+        assert mgr.get_status()["step"] == "waiting_user"
+        fut.set_result(callback_url)
+        assert await task == callback_url
+
+    async def scenario_guard_blocks_click(
+        *,
+        auto_confirm: bool = True,
+        enabled: bool = True,
+        body_text: str = "选择工作区\nAcme Business\n继续",
+        frame_urls: list[str] | None = None,
+        with_prefilled_email: bool = False,
+    ) -> tuple[int, str]:
+        mgr = OAuthJobManager(store)
+        fut: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+        btn = _FakeElement(text="继续", enabled=enabled)
+        locs: dict[str, list[_FakeElement]] = {submit_sel: [btn]}
+        if with_prefilled_email:
+            locs[email_sel] = [_FakeElement(value="biz@example.com")]
+        page = _FakePage(
+            url="https://auth.openai.com/sign-in-with-chatgpt/codex/consent",
+            body_text=body_text,
+            locators=locs,
+            frame_urls=frame_urls,
+        )
+        task = asyncio.create_task(
+            mgr._wait_and_assist_login(
+                page=page,  # type: ignore[arg-type]
+                entry=entry,
+                auto_fill=True,
+                auto_confirm_consent=auto_confirm,
+                callback_future=fut,
+                poll_interval=0.01,
+                confirm_grace_seconds=0.02,
+            )
+        )
+        await asyncio.sleep(0.06)
+        status = mgr.get_status()
+        fut.set_result(callback_url)
+        await task
+        return btn.click_count, status["step"]
+
+    async def run_all() -> None:
+        await scenario_single_step()
+        await scenario_two_step_workspace_then_consent()
+        await scenario_no_repeat_click_when_page_unchanged()
+
+        assert await scenario_guard_blocks_click(auto_confirm=False) == (0, "waiting_user")
+        assert await scenario_guard_blocks_click(enabled=False) == (0, "waiting_user")
+        assert await scenario_guard_blocks_click(
+            body_text="选择工作区\nAcme Business\nAccess denied: policy_denied"
+        ) == (0, "waiting_user")
+        assert await scenario_guard_blocks_click(
+            frame_urls=["https://challenges.cloudflare.com/cdn-cgi/challenge-platform"]
+        ) == (0, "waiting_user")
+        clicks, _ = await scenario_guard_blocks_click(with_prefilled_email=True)
+        assert clicks == 0
+
+    asyncio.run(run_all())
