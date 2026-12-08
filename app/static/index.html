@@ -84,6 +84,10 @@
         <span class="stat-label">最近失败</span>
         <span class="stat-value mono stat-danger" id="stat-failed">0</span>
       </div>
+      <div class="stat-tile">
+        <span class="stat-label">已封禁</span>
+        <span class="stat-value mono stat-banned" id="stat-banned">0</span>
+      </div>
     </section>
 
     <!-- 中转站连接配置 -->
@@ -327,6 +331,9 @@
                 <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="9" r="5.5"/><path d="M13.5 13.5L17 17"/></svg>
                 <input type="text" id="queue-search" placeholder="筛选邮箱 / ID..." />
               </div>
+              <button type="button" class="btn btn-danger btn-sm hidden" id="btn-delete-banned" disabled>
+                <span id="delete-banned-label">批量删除已封禁</span>
+              </button>
               <button type="button" class="btn btn-primary btn-sm" id="btn-batch-run" disabled>
                 <svg viewBox="0 0 20 20" width="13" height="13" fill="currentColor"><path d="M6 4l10 6-10 6V4z"/></svg>
                 <span id="batch-run-label">批量登入选中</span>
@@ -340,6 +347,7 @@
               <button type="button" class="filter-pill" data-filter="idle">未运行</button>
               <button type="button" class="filter-pill" data-filter="success">成功</button>
               <button type="button" class="filter-pill" data-filter="error">失败</button>
+              <button type="button" class="filter-pill" data-filter="banned">已封禁</button>
               <button type="button" class="filter-pill" data-filter="attention">待处理</button>
             </div>
             <span class="hint-text" id="selected-hint">未勾选账号</span>
@@ -529,6 +537,25 @@
       </div>
       <p id="resolve-msg" role="status"></p>
     </form>
+  </dialog>
+  <dialog id="delete-banned-dialog" class="card resolve-dialog"
+          aria-labelledby="delete-banned-title" aria-describedby="delete-banned-scope">
+    <div class="card-body">
+      <h3 class="card-title" id="delete-banned-title"></h3>
+      <p class="hint-text" id="delete-banned-scope"></p>
+      <ul class="delete-banned-list" id="delete-banned-targets" aria-label="待删除账号"></ul>
+      <label class="delete-banned-option">
+        <input class="styled-cb" type="checkbox" id="delete-banned-remote" checked />
+        同时从 Sub2API 中转站删除对应账号（物理删除，不可恢复）
+      </label>
+      <p class="hint-text" id="delete-banned-hint"></p>
+      <p class="inline-msg" id="delete-banned-msg" role="status"></p>
+      <ul class="delete-banned-list hidden" id="delete-banned-results" aria-label="保留的账号"></ul>
+      <div class="actions-row mt-12">
+        <button type="button" class="btn btn-ghost btn-sm" id="delete-banned-cancel" autofocus>取消</button>
+        <button type="button" class="btn btn-danger btn-sm" id="delete-banned-confirm">确认删除</button>
+      </div>
+    </div>
   </dialog>
   <div class="modal-backdrop hidden" id="edit-modal">
     <div class="modal" role="dialog" aria-modal="true" aria-labelledby="edit-modal-title">

@@ -43,7 +43,7 @@ class Sub2APIConfig(BaseModel):
 
 
 class RunResult(BaseModel):
-    status: Literal["success", "error", "cancelled", "reconcile_required", "skipped"]
+    status: Literal["success", "error", "banned", "cancelled", "reconcile_required", "skipped"]
     message: str
     stage: Literal["login", "exchange", "exchanged", "write", "written"] = "login"
     account_id: Optional[int] = None
@@ -57,7 +57,7 @@ class RunResult(BaseModel):
 class BatchItem(BaseModel):
     entry_id: str
     email: str
-    status: Literal["pending", "running", "success", "error", "cancelled", "reconcile_required", "skipped"] = "pending"
+    status: Literal["pending", "running", "success", "error", "banned", "cancelled", "reconcile_required", "skipped"] = "pending"
     message: str = ""
     account_id: Optional[int] = None
 
@@ -153,6 +153,16 @@ class StartJobRequest(BaseModel):
     """Request payload to start OAuth login for selected entries."""
 
     entry_ids: list[str] = Field(..., min_length=1)
+
+
+class DeleteBannedAccountsRequest(BaseModel):
+    entry_ids: Optional[list[Nonempty]] = Field(default=None, min_length=1)
+    delete_remote: bool = True
+
+    @field_validator("entry_ids")
+    @classmethod
+    def _unique_entry_ids(cls, entry_ids: Optional[list[str]]) -> Optional[list[str]]:
+        return list(dict.fromkeys(entry_ids)) if entry_ids is not None else None
 
 
 class ManualCallbackRequest(BaseModel):

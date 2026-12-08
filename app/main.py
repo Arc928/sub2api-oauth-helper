@@ -17,6 +17,7 @@ from app.models import (
     AccountEntry,
     AccountUpdateRequest,
     BatchImportRequest,
+    DeleteBannedAccountsRequest,
     ImportStorageRequest,
     ManualCallbackRequest,
     RecoverStorageRequest,
@@ -223,6 +224,17 @@ def create_app(
             "count": len(created),
             "accounts": [_serialize_account(item) for item in created],
         }
+
+    @application.post("/api/accounts/banned/delete")
+    async def delete_banned_accounts(payload: DeleteBannedAccountsRequest | None = None) -> dict[str, Any]:
+        payload = payload or DeleteBannedAccountsRequest()
+        try:
+            result = await runner.delete_banned_accounts(payload.entry_ids, delete_remote=payload.delete_remote)
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return {**result, **job_snapshot()}
 
     @application.get("/api/accounts/{entry_id}")
     async def get_account(entry_id: str) -> dict[str, Any]:

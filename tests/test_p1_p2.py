@@ -1,6 +1,7 @@
 """Regression coverage for batch recovery, diagnostics, and local import."""
 
 import asyncio
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
 import httpx
@@ -9,10 +10,11 @@ from fastapi.testclient import TestClient
 
 from app.main import create_app
 from app.models import AccountCreateRequest, BatchItem, BatchSnapshot, RunResult, Sub2APIConfig
-from app.oauth_runner import CallbackSession, OAuthJobManager
-from app.storage import StateStore
+from app.oauth_runner import AccountBanned, CallbackSession, OAuthJobManager
+from app.storage import StateStore, StorageError
 from app.sub2api_client import Sub2APIClient
 from app.totp_utils import normalize_totp_secret
+from tests.test_core import BANNED_PAGE_BODY, BANNED_PAGE_URL, BANNED_REQUEST_ID
 from tests.test_p0 import (
     BASE, CALLBACK, CONFIG, EMAIL, auth_url, configured_runner, install_remote,
     local_client, remote_account, run_and_wait, success,
@@ -52,6 +54,26 @@ def test_blank_error_does_not_consume_callback():
         assert not future.done()
         assert session.accept(f"{CALLBACK}?state=state&error=&code=code")
         assert await future == ("code", "state")
+
+    asyncio.run(test())
+
+
+@pytest.mark.parametrize("query,exception,code", [
+    ("error=account_deactivated", AccountBanned, "account_deactivated"),
+    ("error=access_denied&error_description=Your+account+has+been+deactivated", AccountBanned, ""),
+    ("error=access_denied", ValueError, ""),
+])
+def test_banned_callback_and_generic_denial(query, exception, code):
+    async def test():
+        future = asyncio.get_running_loop().create_future()
+        session = CallbackSession("run", "item", "state", CALLBACK, future)
+        assert session.accept(f"{CALLBACK}?state=state&{query}") is False
+        with pytest.raises(exception) as caught:
+            await future
+        if exception is AccountBanned:
+            assert caught.value.error_code == code
+        else:
+            assert "access_denied" in str(caught.value)
 
     asyncio.run(test())
 
@@ -149,6 +171,454 @@ def test_skip_batch_duplicates_catalog_and_retry(tmp_path, monkeypatch):
             assert [item["entry_id"] for item in retry.json()["job"]["items"]] == [first.id]
             await asyncio.wait_for(runner._task, 2)
             assert len(updates) == 2
+
+    asyncio.run(test())
+
+
+def test_banned_batch_closes_browser_and_persists_without_remote_write(tmp_path, monkeypatch):
+    store, banned, runner = configured_runner(tmp_path, mode="reauth")
+    store.update_config(CONFIG.model_copy(update={"enable_schedulable_after_reauth": True}))
+    failed = store.add_account(AccountCreateRequest(email="failed@example.com", password="pw", mode="create"))
+    authorized = store.add_account(AccountCreateRequest(email="authorized@example.com", password="pw", mode="create"))
+    browser_events = []
+    request_log = []
+
+    def remote(request):
+        path = request.url.path
+        entry_id = runner.get_status()["current_entry_id"]
+        request_log.append((entry_id, request.method, path.rsplit("/", 1)[-1]))
+        if request.method == "GET" and path.endswith("/accounts/73"):
+            return success(remote_account())
+        if path.endswith("/generate-auth-url"):
+            return auth_url()
+        assert entry_id == authorized.id
+        if path.endswith("/exchange-code"):
+            return success({"email": authorized.email, "access_token": "access"})
+        if request.method == "POST" and path.endswith("/accounts"):
+            return success({"id": 42})
+        pytest.fail(f"Unexpected remote request: {request.method} {path}")
+
+    class BrowserContext:
+        def __init__(self, entry_id):
+            self.entry_id = entry_id
+            self.url = BANNED_PAGE_URL
+
+        async def route(self, matcher, handler):
+            self.matcher = matcher
+            self.handler = handler
+
+        async def new_page(self):
+            return self
+
+        async def goto(self, *args, **kwargs):
+            if self.entry_id == banned.id:
+                return
+            query = "error=access_denied" if self.entry_id == failed.id else "code=code"
+            url = f"{CALLBACK}?state=state&{query}"
+            assert self.matcher(url)
+
+            async def fulfill(status, **kwargs):
+                assert status == (400 if self.entry_id == failed.id else 200)
+
+            await self.handler(SimpleNamespace(request=SimpleNamespace(url=url), fulfill=fulfill))
+
+        def is_closed(self):
+            return False
+
+        async def inner_text(self, selector, timeout):
+            return BANNED_PAGE_BODY
+
+        async def close(self):
+            browser_events.append((self.entry_id, "context closed"))
+
+    @asynccontextmanager
+    async def playwright():
+        yield object()
+
+    async def launch(_):
+        entry_id = runner.get_status()["current_entry_id"]
+        browser_events.append((entry_id, "opened"))
+
+        async def new_context():
+            return BrowserContext(entry_id)
+
+        async def close():
+            browser_events.append((entry_id, "browser closed"))
+
+        return SimpleNamespace(new_context=new_context, close=close)
+
+    login_in_browser = runner._login_in_browser
+    install_remote(monkeypatch, runner, remote)
+    monkeypatch.setattr(runner, "_login_in_browser", login_in_browser)
+    monkeypatch.setattr(runner, "_launch_visible_browser", launch)
+    monkeypatch.setattr("app.oauth_runner.async_playwright", playwright)
+
+    async def test():
+        await run_and_wait(runner, banned, failed, authorized)
+        assert browser_events == [
+            (entry.id, action) for entry in (banned, failed, authorized)
+            for action in ("opened", "context closed", "browser closed")
+        ]
+        assert [request for request in request_log if request[0] == banned.id] == [
+            (banned.id, "GET", "73"),
+            (banned.id, "POST", "generate-auth-url"),
+        ]
+        assert not runner.get_status()["accepts_callback"]
+        assert any(f"🚫 {banned.email}" in log for log in runner.get_status()["logs"])
+        reloaded = StateStore(store.file_path)
+        result = reloaded.get_account(banned.id).run_result
+        assert result.status == "banned" and result.stage == "login"
+        assert "account_deactivated" in result.message and BANNED_REQUEST_ID in result.message
+        for job in (runner, OAuthJobManager(reloaded)):
+            status = job.get_status()
+            assert status["step"] == "partial"
+            assert status["banned_count"] == status["completed_count"] == status["failed_count"] == 1
+            assert [item["status"] for item in status["items"]] == ["banned", "error", "success"]
+
+        async with local_client(store, runner) as client:
+            response = await client.post("/api/jobs/retry-failed")
+            assert response.status_code == 200
+            assert [item["entry_id"] for item in response.json()["job"]["items"]] == [failed.id]
+            await asyncio.wait_for(runner._task, 2)
+
+            response = await client.post("/api/jobs/start", json={"entry_ids": [banned.id, authorized.id]})
+            assert response.status_code == 200
+            await asyncio.wait_for(runner._task, 2)
+            response = await client.post("/api/jobs/retry-failed")
+            assert response.status_code == 400
+            assert response.json()["detail"] == "此批次没有可继续的账号（已封禁账号已默认跳过）。"
+            response = await client.post("/api/jobs/resume")
+            assert response.status_code == 400
+            assert response.json()["detail"] == "此批次没有可继续的账号。"
+
+            response = await client.put(f"/api/accounts/{banned.id}", json={"display_name": "Edited"})
+            assert response.status_code == 200
+            assert response.json()["account"]["last_status"] == "banned"
+            response = await client.post("/api/jobs/start", json={"entry_ids": [banned.id]})
+            assert response.status_code == 200
+            await asyncio.wait_for(runner._task, 2)
+            assert runner.get_status()["step"] == "error"
+            assert runner.get_status()["banned_count"] == 1
+
+            backup = (await client.get("/api/storage/export")).json()
+            assert backup["version"] == 1
+            restored = StateStore(tmp_path / "restored" / "state.json")
+            async with local_client(restored, OAuthJobManager(restored)) as restore_client:
+                response = await restore_client.post("/api/storage/import", json={"backup": backup, "preview": False})
+                assert response.status_code == 200
+            restored_entry = StateStore(restored.file_path).get_account(banned.id)
+            assert restored_entry.last_status == restored_entry.run_result.status == "banned"
+            assert restored_entry.run_result.message == result.message
+
+            previous_requests = request_log.copy()
+            assert (await client.delete(f"/api/accounts/{banned.id}")).status_code == 200
+            assert store.get_account(banned.id) is None
+            assert request_log == previous_requests
+
+    asyncio.run(test())
+
+
+BULK_DELETE_PATH = "/api/accounts/banned/delete"
+REMOTE_ACCOUNTS_PATH = "/api/v1/admin/accounts"
+
+
+def add_banned_account(store, email, *, target=None, last=None, operation_id=""):
+    entry = store.add_account(AccountCreateRequest(email=email, password="pw", target_account_id=target))
+    result = RunResult(status="banned", message="账号已封禁", operation_id=operation_id)
+    return store.record_run_result(
+        entry.id, status=result.status, message=result.message, result=result, sub2api_account_id=last,
+    )
+
+
+def test_bulk_delete_verifies_targets_and_reports_partial_results(tmp_path, monkeypatch):
+    store = StateStore(tmp_path / "state.json")
+    store.update_config(CONFIG)
+    runner = OAuthJobManager(store)
+    entries = {
+        "explicit": add_banned_account(store, "same@example.com", target=11),
+        "duplicate": add_banned_account(store, "Same@Example.com", last=11),
+        "duplicate_other": add_banned_account(store, "other@example.com", target=11),
+        "missing_id": add_banned_account(store, "previous@example.com", last=12),
+        "matched": add_banned_account(store, "matched@example.com"),
+        "unmatched": add_banned_account(store, "unmatched@example.com"),
+        "ambiguous": add_banned_account(store, "ambiguous@example.com"),
+        "conflict": add_banned_account(store, "conflict@example.com", target=28, last=29),
+        "wrong_email": add_banned_account(store, "wrong@example.com", target=31),
+        "unknown_email": add_banned_account(store, "unknown@example.com", target=32),
+        "operation": add_banned_account(store, "operation@example.com", target=33, operation_id="verified"),
+        "removed_after_fetch": add_banned_account(store, "race@example.com", target=34),
+    }
+    ordinary = store.add_account(AccountCreateRequest(email="ordinary@example.com", password="pw", target_account_id=99))
+    catalog = [
+        remote_account(21, email="matched@example.com"),
+        remote_account(22, email="ambiguous@example.com"),
+        remote_account(23, email="ambiguous@example.com"),
+    ]
+    details = {
+        11: remote_account(11, email="same@example.com"),
+        21: catalog[0],
+        31: remote_account(31, email="different@example.com"),
+        32: remote_account(32, email=""),
+        33: remote_account(33, email="", operation_id="verified"),
+        34: remote_account(34, email="race@example.com"),
+    }
+    calls = []
+
+    def remote(request):
+        path = request.url.path
+        calls.append((request.method, path))
+        if path == REMOTE_ACCOUNTS_PATH:
+            assert request.method == "GET" and request.url.params["page_size"] == "200"
+            return success({"items": catalog, "total": len(catalog)})
+        account_id = int(path.rsplit("/", 1)[-1])
+        if request.method == "GET":
+            return success(details[account_id]) if account_id in details else httpx.Response(404)
+        assert request.method == "DELETE"
+        return httpx.Response(404 if account_id == 34 else 204)
+
+    install_remote(monkeypatch, runner, remote)
+    runner._catalog = [remote_account()]
+
+    async def test():
+        ids = [entry.id for entry in entries.values()]
+        async with local_client(store, runner) as client:
+            response = await client.post(BULK_DELETE_PATH, json={
+                "entry_ids": [*ids, ordinary.id, "missing", ids[0], ordinary.id],
+            })
+        assert response.status_code == 200
+        result = response.json()
+        assert result["ok"] is False and result["delete_remote"] is True
+        assert result["requested_count"] == len(entries) and result["failed_count"] == 5
+        assert result["deleted_local_count"] == 7 and result["deleted_remote_count"] == 3
+        assert result["remote_not_found_count"] == 3
+        assert result["deleted_remote_ids"] == [11, 21, 33]
+        assert result["storage_error"] == "" and result["skipped_ids"] == [ordinary.id, "missing"]
+        assert [item["entry_id"] for item in result["items"]] == ids
+        items = dict(zip(entries, result["items"]))
+        for name, expected_status, message in [
+            ("explicit", "deleted", "#11"),
+            ("duplicate", "already_deleted", "已在本次操作中删除"),
+            ("duplicate_other", "error", "邮箱与 other@example.com 不符"),
+            ("missing_id", "not_found", "#12 已不存在"),
+            ("matched", "deleted", "#21"),
+            ("unmatched", "not_found", "未找到对应账号"),
+            ("ambiguous", "error", "匹配多个"),
+            ("conflict", "error", "目标账号 ID #28 与上次写入 ID #29 不一致"),
+            ("wrong_email", "error", "different@example.com"),
+            ("unknown_email", "error", "无法确认远端账号"),
+            ("operation", "deleted", "#33"),
+            ("removed_after_fetch", "not_found", "#34 已不存在"),
+        ]:
+            assert items[name]["remote_status"] == expected_status
+            assert items[name]["local_deleted"] == (expected_status != "error")
+            assert message in items[name]["message"]
+        expected_ids = [item["entry_id"] for item in items.values() if item["local_deleted"]]
+        assert result["deleted_ids"] == expected_ids
+        assert [entry["id"] for entry in result["accounts"]] == [
+            *(item["entry_id"] for item in items.values() if not item["local_deleted"]), ordinary.id,
+        ]
+        assert calls == [
+            ("GET", f"{REMOTE_ACCOUNTS_PATH}/11"), ("DELETE", f"{REMOTE_ACCOUNTS_PATH}/11"),
+            ("GET", f"{REMOTE_ACCOUNTS_PATH}/12"), ("GET", REMOTE_ACCOUNTS_PATH),
+            ("GET", f"{REMOTE_ACCOUNTS_PATH}/21"), ("DELETE", f"{REMOTE_ACCOUNTS_PATH}/21"),
+            ("GET", f"{REMOTE_ACCOUNTS_PATH}/31"), ("GET", f"{REMOTE_ACCOUNTS_PATH}/32"),
+            ("GET", f"{REMOTE_ACCOUNTS_PATH}/33"), ("DELETE", f"{REMOTE_ACCOUNTS_PATH}/33"),
+            ("GET", f"{REMOTE_ACCOUNTS_PATH}/34"), ("DELETE", f"{REMOTE_ACCOUNTS_PATH}/34"),
+        ]
+        assert runner._catalog is None and result["job"]["logs"] == []
+
+    asyncio.run(test())
+
+
+def test_bulk_delete_catalog_failure_is_cached_without_blocking_explicit_ids(tmp_path, monkeypatch):
+    store, _, runner = configured_runner(tmp_path)
+    first = add_banned_account(store, "first@example.com")
+    second = add_banned_account(store, "second@example.com")
+    explicit = add_banned_account(store, "explicit@example.com", target=61)
+    calls = []
+
+    def remote(request):
+        calls.append((request.method, request.url.path))
+        if request.url.path == REMOTE_ACCOUNTS_PATH:
+            return httpx.Response(503, json={"message": "catalog unavailable"})
+        return (success(remote_account(61, email=explicit.email)) if request.method == "GET"
+                else httpx.Response(204))
+
+    install_remote(monkeypatch, runner, remote)
+
+    async def test():
+        async with local_client(store, runner) as client:
+            result = (await client.post(BULK_DELETE_PATH)).json()
+        assert [item["entry_id"] for item in result["items"]] == [first.id, second.id, explicit.id]
+        assert [item["remote_status"] for item in result["items"]] == ["error", "error", "deleted"]
+        assert all("catalog unavailable" in item["message"] for item in result["items"][:2])
+        assert calls == [
+            ("GET", REMOTE_ACCOUNTS_PATH), ("GET", f"{REMOTE_ACCOUNTS_PATH}/61"),
+            ("DELETE", f"{REMOTE_ACCOUNTS_PATH}/61"),
+        ]
+
+    asyncio.run(test())
+
+
+@pytest.mark.parametrize("failure", [500, httpx.ReadTimeout, 403])
+def test_bulk_delete_preserves_local_after_remote_failure_then_recovers(tmp_path, monkeypatch, failure):
+    store, _, runner = configured_runner(tmp_path)
+    entry = add_banned_account(store, "retry@example.com", target=17)
+    calls = []
+    remote_absent = False
+
+    def remote(request):
+        calls.append(request.method)
+        assert request.url.path == f"{REMOTE_ACCOUNTS_PATH}/17"
+        if request.method == "GET":
+            return httpx.Response(404) if remote_absent else success(remote_account(17, email=entry.email))
+        if failure is httpx.ReadTimeout:
+            raise failure("reply missing", request=request)
+        return httpx.Response(failure, json={"message": "delete failed"})
+
+    install_remote(monkeypatch, runner, remote)
+
+    async def test():
+        nonlocal remote_absent
+        async with local_client(store, runner) as client:
+            response = await client.post(BULK_DELETE_PATH)
+            assert response.status_code == 200
+            failed = response.json()
+            assert not failed["ok"] and failed["deleted_ids"] == [] and failed["deleted_remote_ids"] == []
+            assert failed["items"][0]["remote_status"] == "error"
+            assert ("删除回执未确认" if failure != 403 else "delete failed") in failed["items"][0]["message"]
+            assert store.get_account(entry.id) is not None
+            remote_absent = True
+            retried = (await client.post(BULK_DELETE_PATH)).json()
+            assert retried["ok"] and retried["deleted_ids"] == [entry.id]
+            assert retried["remote_not_found_count"] == 1
+        assert calls == ["GET", "DELETE", "GET"]
+
+    asyncio.run(test())
+
+
+def test_bulk_local_delete_and_single_delete_never_use_sub2api(tmp_path, monkeypatch):
+    store = StateStore(tmp_path / "state.json")
+    pending = add_banned_account(store, "pending@example.com", target=11)
+    legacy = store.add_account(AccountCreateRequest(email="legacy@example.com", password="pw"))
+    store.record_run_result(legacy.id, status="banned", message="旧记录")
+    single = add_banned_account(store, "single@example.com", target=12)
+    ordinary = store.add_account(AccountCreateRequest(email="ordinary@example.com", password="pw"))
+    store.record_run_result(
+        ordinary.id, status="banned", message="旧记录", result=RunResult(status="success", message="已更新"),
+    )
+    runner = OAuthJobManager(store)
+    runner._pending_saves[pending.id] = pending.run_result, "save failed"
+    monkeypatch.setattr(runner, "_client", lambda *_: pytest.fail("Unexpected Sub2API client"))
+
+    async def test():
+        async with local_client(store, runner) as client:
+            assert (await client.post(BULK_DELETE_PATH, json={"entry_ids": []})).status_code == 422
+            assert (await client.post(BULK_DELETE_PATH, json={"entry_ids": [ordinary.id]})).status_code == 400
+            assert (await client.post(BULK_DELETE_PATH)).status_code == 400
+            assert len(store.list_accounts()) == 4
+            blocked = (await client.post(BULK_DELETE_PATH, json={"entry_ids": [pending.id]})).json()
+            assert blocked["items"][0]["remote_status"] == "blocked"
+            assert blocked["failed_count"] == blocked["requested_count"] == 1
+            assert not blocked["ok"]
+            response = await client.post(BULK_DELETE_PATH, json={
+                "entry_ids": [legacy.id, ordinary.id, pending.id], "delete_remote": False,
+            })
+            assert response.status_code == 200
+            result = response.json()
+            assert result["requested_count"] == 2 and result["deleted_ids"] == [legacy.id]
+            assert result["skipped_ids"] == [ordinary.id] and not result["delete_remote"]
+            assert not result["ok"] and result["failed_count"] == 1
+            assert [item["remote_status"] for item in result["items"]] == ["skipped", "blocked"]
+            assert (await client.delete(f"/api/accounts/{single.id}")).status_code == 200
+        assert [item.id for item in store.list_accounts()] == [pending.id, ordinary.id]
+
+    asyncio.run(test())
+
+
+def test_bulk_delete_rejects_running_shutdown_and_unloadable_state(tmp_path, monkeypatch):
+    store, _, runner = configured_runner(tmp_path)
+    add_banned_account(store, "banned@example.com", target=81)
+    monkeypatch.setattr(runner, "_client", lambda *_: pytest.fail("Unexpected Sub2API client"))
+
+    async def test():
+        async with local_client(store, runner) as client:
+            runner._state.running = True
+            assert (await client.post(BULK_DELETE_PATH)).status_code == 409
+            runner._state.running = False
+            runner._closing = True
+            assert (await client.post(BULK_DELETE_PATH)).status_code == 409
+        store.file_path.write_text("corrupt state")
+        broken = StateStore(store.file_path)
+        async with local_client(broken, OAuthJobManager(broken)) as client:
+            assert (await client.post(BULK_DELETE_PATH)).status_code == 409
+        assert broken.file_path.read_text() == "corrupt state"
+
+    asyncio.run(test())
+
+
+def test_bulk_delete_reports_local_save_failure_after_remote_success(tmp_path, monkeypatch):
+    store, _, runner = configured_runner(tmp_path)
+    entry = add_banned_account(store, "banned@example.com", target=91)
+    requests = []
+
+    def remote(request):
+        requests.append((request.method, request.url.path))
+        if request.method == "GET":
+            return success(remote_account(91, email=entry.email))
+        return httpx.Response(204)
+
+    def fail_save(ids):
+        assert ids == [entry.id]
+        raise StorageError("disk full")
+
+    install_remote(monkeypatch, runner, remote)
+    monkeypatch.setattr(store, "delete_accounts_batch", fail_save)
+
+    async def test():
+        async with local_client(store, runner) as client:
+            response = await client.post(BULK_DELETE_PATH)
+        assert response.status_code == 200
+        result = response.json()
+        assert result["ok"] is False and result["storage_error"] == "disk full"
+        assert result["deleted_ids"] == [] and result["deleted_remote_ids"] == [91]
+        assert result["deleted_local_count"] == 0 and result["deleted_remote_count"] == result["failed_count"] == 1
+        assert result["items"][0]["remote_status"] == "deleted"
+        assert not result["items"][0]["local_deleted"]
+        assert "已删除" in result["items"][0]["message"] and "本地记录保存失败" in result["items"][0]["message"]
+        assert store.get_account(entry.id) is not None
+        assert requests == [("GET", f"{REMOTE_ACCOUNTS_PATH}/91"), ("DELETE", f"{REMOTE_ACCOUNTS_PATH}/91")]
+
+    asyncio.run(test())
+
+
+def test_bulk_delete_commits_confirmed_removals_when_interrupted(tmp_path, monkeypatch):
+    store, _, runner = configured_runner(tmp_path)
+    first = add_banned_account(store, "first@example.com", target=51)
+    second = add_banned_account(store, "second@example.com", target=52)
+
+    async def test():
+        entered_second = asyncio.Event()
+
+        async def remote(request):
+            if request.url.path.endswith("/52"):
+                assert request.method == "GET"
+                entered_second.set()
+                await asyncio.Future()
+            return (success(remote_account(51, email=first.email)) if request.method == "GET"
+                    else httpx.Response(204))
+
+        install_remote(monkeypatch, runner, remote)
+        job = asyncio.create_task(runner.delete_banned_accounts())
+        await asyncio.wait_for(entered_second.wait(), 2)
+        job.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await job
+        assert store.get_account(first.id) is None
+        assert store.get_account(second.id).last_status == "banned"
+        assert [entry.id for entry in StateStore(store.backup_path).list_accounts()] == [
+            entry.id for entry in store.list_accounts()
+        ]
 
     asyncio.run(test())
 
