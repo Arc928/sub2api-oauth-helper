@@ -37,6 +37,35 @@
       </div>
     </header>
 
+    <section class="card storage-recovery hidden" id="storage-recovery" aria-label="本地状态恢复">
+      <p id="storage-error" role="alert"></p>
+      <div class="actions-row">
+        <button type="button" class="btn btn-secondary btn-sm" data-storage-action="restore_backup">从备份恢复</button>
+        <button type="button" class="btn btn-danger btn-sm" data-storage-action="reset">重置本地状态</button>
+        <span class="inline-msg" id="storage-msg" role="status"></span>
+      </div>
+    </section>
+
+    <details class="card local-backup">
+      <summary class="card-summary">本地备份</summary>
+      <div class="card-body">
+        <p class="muted">备份包含账号密码、2FA 密钥和连接配置。</p>
+        <div class="actions-row">
+          <a class="btn btn-secondary btn-sm" id="backup-export" href="/api/storage/export" download>导出备份</a>
+          <input type="file" id="backup-file" accept=".json,application/json" aria-label="备份文件" />
+          <select id="backup-strategy" aria-label="重复邮箱策略">
+            <option value="skip">跳过重复邮箱</option>
+            <option value="overwrite">覆盖首个同邮箱条目</option>
+            <option value="keep_both">保留两份</option>
+          </select>
+          <label><input type="checkbox" id="backup-config" /> 恢复连接配置</label>
+          <button type="button" class="btn btn-secondary btn-sm" id="backup-preview">预览导入</button>
+          <button type="button" class="btn btn-primary btn-sm hidden" id="backup-import">导入备份</button>
+        </div>
+        <div id="backup-msg" role="status"></div>
+      </div>
+    </details>
+
     <!-- 顶部概览指标条 -->
     <section class="stats-strip" aria-label="账号概览">
       <div class="stat-tile">
@@ -167,6 +196,7 @@
           </button>
           <span class="inline-msg" id="cfg-msg"></span>
         </div>
+        <div class="result-actions" id="connection-results" aria-live="polite"></div>
       </div>
     </details>
 
@@ -275,10 +305,12 @@
                   </select>
                 </label>
                 <div class="field align-end">
-                  <button type="submit" class="btn btn-primary full-width">解析并批量导入</button>
+                  <button type="submit" class="btn btn-primary full-width">预览批量导入</button>
                 </div>
               </div>
               <div class="inline-msg mt-8" id="batch-msg"></div>
+              <div id="batch-preview" class="preview-output" aria-live="polite"></div>
+              <button type="button" class="btn btn-primary btn-sm hidden" id="batch-import">导入有效行</button>
             </form>
           </div>
         </section>
@@ -308,6 +340,7 @@
               <button type="button" class="filter-pill" data-filter="idle">未运行</button>
               <button type="button" class="filter-pill" data-filter="success">成功</button>
               <button type="button" class="filter-pill" data-filter="error">失败</button>
+              <button type="button" class="filter-pill" data-filter="attention">待处理</button>
             </div>
             <span class="hint-text" id="selected-hint">未勾选账号</span>
           </div>
@@ -441,9 +474,13 @@
                   取消当前任务
                 </button>
                 <span class="inline-msg" id="job-msg"></span>
+                <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-skip-job">跳过当前账号</button>
+                <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-extend-wait">延长等待 180 秒</button>
+                <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-resume-job">续跑未执行项</button>
+                <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-retry-failed">重试失败／未完成项</button>
               </div>
 
-              <details class="sub-collapse mt-10" id="manual-callback-details">
+              <details class="sub-collapse mt-10 hidden" id="manual-callback-details">
                 <summary>手动回调 URL 兜底（自动拦截异常时展开）</summary>
                 <div class="mt-8">
                   <div class="input-row">
@@ -453,6 +490,14 @@
                 </div>
               </details>
             </div>
+
+            <p id="job-poll-status" class="inline-msg err" role="status"></p>
+            <p id="job-login-stage" class="hint-text" aria-live="off"></p>
+            <p id="job-input-notes" class="hint-text"></p>
+            <details class="sub-collapse mt-10 hidden" id="job-items">
+              <summary>批次条目</summary>
+              <ul id="job-items-list" class="preview-output"></ul>
+            </details>
 
             <!-- 实时运行日志 -->
             <div class="log-panel mt-14">
@@ -471,6 +516,20 @@
   </div>
 
   <!-- 编辑账号弹窗 -->
+  <dialog id="resolve-dialog" class="card resolve-dialog">
+    <form id="resolve-form" class="card-body">
+      <p id="resolve-hint"></p>
+      <label class="field">在 Sub2API 中核实的账号 ID
+        <input id="resolve-account-id" type="number" min="1" step="1" />
+      </label>
+      <div class="actions-row mt-12">
+        <button type="button" class="btn btn-danger btn-sm" id="resolve-not-written">确认未写入</button>
+        <button type="submit" class="btn btn-primary btn-sm" id="resolve-written">确认已写入</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="resolve-cancel">返回</button>
+      </div>
+      <p id="resolve-msg" role="status"></p>
+    </form>
+  </dialog>
   <div class="modal-backdrop hidden" id="edit-modal">
     <div class="modal" role="dialog" aria-modal="true" aria-labelledby="edit-modal-title">
       <div class="modal-header">

@@ -8,8 +8,13 @@ const state = {
   searchQuery: "",
   statusFilter: "all",
   job: null,
+  storage: null,
   pollTimer: null,
   tickTimer: null,
+  logCursor: 0,
+  logEvents: [],
+  connectionResults: {},
+  reconcileMessages: new Map(),
 };
 
 const $ = (id) => document.getElementById(id);
@@ -66,7 +71,10 @@ async function apiFetch(url, options = {}) {
   }
   if (!res.ok) {
     const detail = (data && (data.detail || data.message)) || `HTTP ${res.status}`;
-    throw new Error(detail);
+    const message = Array.isArray(detail) ? detail.map((item) => item.msg).join("；") : detail;
+    const error = new Error(message);
+    error.status = res.status;
+    throw error;
   }
   return data;
 }
@@ -101,11 +109,17 @@ function getSelectedGroupIds() {
   return Array.from(new Set([...checked, ...manual]));
 }
 
+function accountOutcome(entry) {
+  const pending = state.job?.pending_saves?.[entry.id];
+  const result = pending?.result || entry.run_result;
+  return { pending, result, status: result?.status || entry.last_status };
+}
+
 function updateStatsStrip() {
   const total = state.accounts.length;
   const withTotp = state.accounts.filter((a) => a.has_totp).length;
-  const okCount = state.accounts.filter((a) => a.last_status === "success").length;
-  const errCount = state.accounts.filter((a) => a.last_status === "error").length;
+  const okCount = state.accounts.filter((a) => accountOutcome(a).status === "success").length;
+  const errCount = state.accounts.filter((a) => accountOutcome(a).status === "error").length;
 
   $("stat-total").textContent = String(total);
   $("stat-totp").textContent = String(withTotp);
@@ -118,7 +132,7 @@ function updateSelectionControls() {
   const btn = $("btn-batch-run");
   const label = $("batch-run-label");
   const hint = $("selected-hint");
-  if (btn) btn.disabled = count === 0;
+  if (btn) btn.disabled = count === 0 || state.job?.running || !!state.storage?.load_error;
   if (label) label.textContent = count > 0 ? `批量登入选中 (${count})` : "批量登入选中";
   if (hint) hint.textContent = count > 0 ? `已勾选 ${count} 个账号` : "未勾选账号";
 
@@ -151,12 +165,11 @@ function renderConfig(cfg) {
   }
 
   renderGroupChips();
-  renderProxySelects();
+  renderProxySelects(cfg.default_proxy_id ?? "");
 }
 
-function renderGroupChips() {
+function renderGroupChips(activeIds = new Set(state.config?.default_group_ids || [])) {
   const container = $("cfg-group-chips");
-  const activeIds = new Set((state.config && state.config.default_group_ids) || []);
   if (!state.groups.length) {
     container.innerHTML = '<span class="muted">尚未加载分组，也可直接在右侧填分组 ID</span>';
     return;
@@ -173,9 +186,9 @@ function renderGroupChips() {
     .join("");
 }
 
-function renderProxySelects() {
+function renderProxySelects(defaultValue = $("cfg-default-proxy").value) {
   const selects = [
-    { el: $("cfg-default-proxy"), emptyLabel: "不使用 / 保持原样", val: state.config?.default_proxy_id ?? "" },
+    { el: $("cfg-default-proxy"), emptyLabel: "不使用 / 保持原样", val: defaultValue },
     { el: $("add-sub2api-proxy"), emptyLabel: "跟随默认设置", val: $("add-sub2api-proxy").value },
     { el: $("batch-sub2api-proxy"), emptyLabel: "跟随默认设置", val: $("batch-sub2api-proxy").value },
     { el: $("edit-sub2api-proxy"), emptyLabel: "跟随默认设置", val: $("edit-sub2api-proxy").value },
@@ -185,6 +198,9 @@ function renderProxySelects() {
     for (const p of state.proxies) {
       const label = `#${Number(p.id)} ${escapeHtml(p.name || p.host || "")}`;
       opts.push(`<option value="${Number(p.id)}">${label}</option>`);
+    }
+    if (item.val && !state.proxies.some((proxy) => Number(proxy.id) === Number(item.val))) {
+      opts.push(`<option value="${escapeHtml(item.val)}">#${escapeHtml(item.val)}（列表未加载）</option>`);
     }
     item.el.innerHTML = opts.join("");
     if (item.val !== null && item.val !== undefined && item.val !== "") {
@@ -216,25 +232,32 @@ function modeBadge(entry) {
   return `<span class="pill pill-neutral">智能匹配${idLabel}</span>`;
 }
 
-function statusPill(entry) {
-  if (entry.last_status === "success") {
+function statusPill(status) {
+  if (status === "success") {
     return '<span class="pill pill-success">成功</span>';
   }
-  if (entry.last_status === "error") {
+  if (status === "error") {
     return '<span class="pill pill-danger">失败</span>';
   }
-  if (entry.last_status === "cancelled") {
+  if (status === "cancelled") {
     return '<span class="pill pill-warning">已取消</span>';
   }
+  if (status === "reconcile_required") {
+    return '<span class="pill pill-warning">结果待核对</span>';
+  }
+  if (status === "skipped") return '<span class="pill pill-warning">已跳过</span>';
   return '<span class="pill pill-neutral">未运行</span>';
 }
 
 function getFilteredAccounts() {
   const q = state.searchQuery.trim().toLowerCase();
   return state.accounts.filter((entry) => {
-    if (state.statusFilter === "idle" && entry.last_status) return false;
-    if (state.statusFilter === "success" && entry.last_status !== "success") return false;
-    if (state.statusFilter === "error" && entry.last_status !== "error") return false;
+    const { pending, result, status } = accountOutcome(entry);
+    if (state.statusFilter === "attention" && !pending && status !== "reconcile_required" &&
+        !(result?.stage === "written" && result.scheduling === "pending")) return false;
+    if (state.statusFilter === "idle" && status) return false;
+    if (state.statusFilter === "success" && status !== "success") return false;
+    if (state.statusFilter === "error" && status !== "error") return false;
     if (!q) return true;
     const hay = [
       entry.email,
@@ -282,7 +305,7 @@ function renderAccounts() {
       const totp = entry.totp_preview;
       const expiringCls = totp && totp.remaining <= 5 ? " expiring" : "";
       const totpHtml = totp
-        ? `<button type="button" class="totp-badge mono${expiringCls}" data-action="copy-totp" data-id="${escapeHtml(entry.id)}" data-code="${escapeHtml(totp.code)}" title="点击复制验证码">
+        ? `<button type="button" class="totp-badge mono${expiringCls}" data-action="copy-totp" data-id="${escapeHtml(entry.id)}" title="点击复制验证码">
              <span>${formatTotpCode(totp.code)}</span>
              <span class="totp-sec">${totp.remaining}s</span>
            </button>`
@@ -296,8 +319,23 @@ function renderAccounts() {
         subParts.push(`<span class="meta-chip mono">中转 #${entry.last_sub2api_account_id}</span>`);
       }
 
-      const msgLine = entry.last_message
-        ? `<div class="status-msg">${escapeHtml(entry.last_message)}</div>`
+      const { pending, result, status } = accountOutcome(entry);
+      const message = result?.message || entry.last_message;
+      const msgLine = message
+        ? `<div class="status-msg">${escapeHtml(message)}</div>`
+        : "";
+      const action = pending ? ["retry-save", "补存本地结果"]
+        : status === "reconcile_required" ? ["reconcile", "核对远端结果"]
+        : result?.stage === "written" && result.scheduling === "pending"
+          ? ["retry-scheduling", "重试开启调度"]
+          : null;
+      const locked = state.job?.running || !!state.storage?.load_error;
+      const resultAction = action
+        ? `<div class="result-actions"><button type="button" class="btn btn-secondary btn-xs"
+             data-action="${action[0]}" data-id="${escapeHtml(entry.id)}" ${locked ? "disabled" : ""}>${action[1]}</button>
+             ${!pending && status === "reconcile_required" ? `<button type="button" class="btn btn-ghost btn-xs"
+             data-action="resolve" data-id="${escapeHtml(entry.id)}" ${locked ? "disabled" : ""}>人工确认</button>` : ""}
+             </div>`
         : "";
 
       return `<tr class="${rowCls}">
@@ -315,16 +353,20 @@ function renderAccounts() {
         </td>
         <td>${totpHtml}</td>
         <td>
-          ${statusPill(entry)}
+          ${statusPill(status)}
           ${msgLine}
+          ${pending ? `<div class="status-msg inline-msg err">${escapeHtml(pending.error)}</div>` : ""}
+          ${status === "reconcile_required" && state.reconcileMessages.has(entry.id) ?
+            `<div class="status-msg inline-msg err">${escapeHtml(state.reconcileMessages.get(entry.id))}</div>` : ""}
+          ${resultAction}
         </td>
         <td class="col-actions">
           <div class="action-group">
-            <button type="button" class="btn btn-primary btn-xs" data-action="run-one" data-id="${escapeHtml(entry.id)}">登入</button>
-            <button type="button" class="btn btn-ghost icon-btn" data-action="edit" data-id="${escapeHtml(entry.id)}" title="编辑账号">
+            <button type="button" class="btn btn-primary btn-xs" data-action="run-one" data-id="${escapeHtml(entry.id)}" ${locked || pending || status === "reconcile_required" ? "disabled" : ""}>登入</button>
+            <button type="button" class="btn btn-ghost icon-btn" data-action="edit" data-id="${escapeHtml(entry.id)}" title="编辑账号" ${locked ? "disabled" : ""}>
               <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 3.5l3 3L7 16H4v-3l9.5-9.5z"/></svg>
             </button>
-            <button type="button" class="btn btn-danger icon-btn" data-action="del" data-id="${escapeHtml(entry.id)}" title="删除账号">
+            <button type="button" class="btn btn-danger icon-btn" data-action="del" data-id="${escapeHtml(entry.id)}" title="删除账号" ${locked || pending || status === "reconcile_required" ? "disabled" : ""}>
               <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h12M8 6V4h4v2M6 6l1 10h6l1-10"/></svg>
             </button>
           </div>
@@ -342,6 +384,10 @@ const STEP_MAP = {
   logging_in: { label: "浏览器登录中", cls: "pill-info" },
   waiting_user: { label: "等待人工操作", cls: "pill-warning" },
   exchanging: { label: "回写 Sub2API 中", cls: "pill-info" },
+  cancelling: { label: "正在取消", cls: "pill-warning" },
+  reconcile_required: { label: "有结果待核对", cls: "pill-warning" },
+  interrupted: { label: "可续跑", cls: "pill-warning" },
+  partial: { label: "部分完成", cls: "pill-warning" },
   done: { label: "已完成", cls: "pill-success" },
   error: { label: "执行失败", cls: "pill-danger" },
   cancelled: { label: "已取消", cls: "pill-warning" },
@@ -379,37 +425,92 @@ function renderStepper(step) {
     nodes[0].classList.add("done");
     lines[0].classList.add("done");
     nodes[3].classList.add("error");
-  } else if (step === "cancelled") {
+  } else if (step === "cancelled" || step === "cancelling") {
     nodes[1].classList.add("waiting");
+  } else if (step === "reconcile_required" || step === "partial") {
+    nodes[3].classList.add("waiting");
   }
 }
 
-function renderLogs(logs) {
-  const logsEl = $("job-logs");
-  if (!logs || !logs.length) {
-    logsEl.innerHTML = '<div class="log-empty">尚未运行任务。点击左侧任意账号的「登入」开始。</div>';
-    return;
+function renderLogs(job, previousRun) {
+  const container = $("job-logs");
+  const events = job.events || [];
+  const reset = previousRun !== job.run_id || job.logs_reset;
+  const added = reset ? events : events.filter((event) => event.id > state.logCursor);
+  if (!reset && !added.length) return;
+  const wasAtEnd = container.scrollHeight - container.scrollTop - container.clientHeight < 20;
+  if (reset) {
+    container.replaceChildren();
+    state.logEvents = [];
   }
-  logsEl.innerHTML = logs
-    .map((line) => {
-      let cls = "log-line";
-      if (line.includes("✅")) cls += " ok";
-      else if (line.includes("❌")) cls += " err";
-      else if (line.includes("⏸") || line.includes("⏹")) cls += " warn";
+  container.querySelector(".log-empty")?.remove();
+  for (const event of added) {
+    const row = document.createElement("div");
+    row.className = "log-line";
+    if (event.message.includes("✅")) row.classList.add("ok");
+    if (event.message.includes("❌")) row.classList.add("err");
+    if (/[⏸⏹⏭]/u.test(event.message)) row.classList.add("warn");
+    const timestamp = document.createElement("span");
+    timestamp.className = "log-ts";
+    timestamp.textContent = "[" + event.time + "] ";
+    row.append(timestamp, document.createTextNode(event.message));
+    container.append(row);
+    state.logEvents.push(event);
+  }
+  if (state.logEvents.length > 1000) {
+    state.logEvents.splice(0, state.logEvents.length - 1000);
+    while (container.children.length > 1000) container.firstChild.remove();
+  }
+  if (!container.children.length) {
+    const empty = document.createElement("div");
+    empty.className = "log-empty";
+    empty.textContent = "尚无当前批次日志。";
+    container.append(empty);
+  }
+  state.logCursor = job.log_cursor || 0;
+  if (wasAtEnd || reset) container.scrollTop = container.scrollHeight;
+}
 
-      const m = line.match(/^(\[\d{2}:\d{2}:\d{2}\])\s?(.*)$/);
-      if (m) {
-        return `<div class="${cls}"><span class="log-ts">${escapeHtml(m[1])}</span>${escapeHtml(m[2])}</div>`;
-      }
-      return `<div class="${cls}">${escapeHtml(line)}</div>`;
-    })
-    .join("");
-  logsEl.scrollTop = logsEl.scrollHeight;
+const STAGE_LABELS = {
+  launching_browser: "启动浏览器", loading_page: "加载授权页面", human_verification: "人机验证",
+  email_otp: "邮箱验证码", totp: "认证器验证码", workspace_consent: "工作区授权",
+  unknown_page: "等待浏览器操作", waiting_callback: "等待回调", manual_login: "手动登录",
+  email: "输入邮箱", password: "输入密码",
+};
+
+function renderBatchDetails(job) {
+  const items = job.items || [];
+  const pending = items.some((item) => item.status === "pending");
+  const retryable = items.some((item) => ["error", "cancelled", "skipped"].includes(item.status));
+  $("btn-skip-job").classList.toggle("hidden", !job.can_skip);
+  $("btn-extend-wait").classList.toggle("hidden", !job.can_extend_wait);
+  $("btn-resume-job").classList.toggle("hidden", job.running || !pending);
+  $("btn-retry-failed").classList.toggle("hidden", job.running || !retryable);
+  $("job-login-stage").textContent = [
+    STAGE_LABELS[job.login_stage],
+    job.wait_remaining_seconds == null ? "" : "剩余 " + job.wait_remaining_seconds + " 秒",
+  ].filter(Boolean).join(" · ");
+  const notes = [
+    job.missing_ids?.length ? "缺失 ID " + job.missing_ids.join("、") : "",
+    job.duplicate_ids?.length ? "重复 ID 已合并 " + job.duplicate_ids.join("、") : "",
+    job.blocked_ids?.length ? "待处理账号未加入队列 " + job.blocked_ids.join("、") : "",
+    !job.running && job.reconcile_count ? "待核对账号可在账号列表处理。" : "",
+  ];
+  $("job-input-notes").textContent = notes.filter(Boolean).join(" · ");
+  $("job-items").classList.toggle("hidden", !items.length);
+  $("job-items-list").innerHTML = items.map((item) =>
+    "<li>" + escapeHtml(item.email) + " " + (item.status === "pending" ? "待运行" :
+      item.status === "running" ? "运行中" : statusPill(item.status)) +
+    (item.account_id ? " #" + escapeHtml(item.account_id) : "") +
+    (item.message ? " " + escapeHtml(item.message) : "") + "</li>"
+  ).join("");
 }
 
 function renderJob(job) {
   const prevRunning = state.job?.running;
+  const previousRun = state.job?.run_id;
   const prevEntryId = state.job?.current_entry_id;
+  const previousPending = state.job?.pending_saves;
   state.job = job;
   if (!job) return;
 
@@ -425,8 +526,13 @@ function renderJob(job) {
     $("job-progress-text").textContent = job.running
       ? `进度 ${job.current_index} / ${job.total_count} · ${job.current_email}`
       : `最近队列：共 ${job.total_count} 个`;
-    $("job-stats-text").textContent = `成功 ${job.completed_count} · 失败 ${job.failed_count}`;
-    const doneRatio = ((job.completed_count + job.failed_count) / job.total_count) * 100;
+    const finished = (job.items || []).filter((item) => !["pending", "running"].includes(item.status)).length;
+    const remaining = job.total_count - finished;
+    $("job-stats-text").textContent =
+      `成功 ${job.completed_count} · 失败 ${job.failed_count} · 已取消 ${job.cancelled_count} · 待核对 ${job.reconcile_count}` +
+      (job.skipped_count ? ` · 已跳过 ${job.skipped_count}` : "") +
+      (!job.running && remaining ? ` · 未开始 ${remaining}` : "");
+    const doneRatio = (finished / job.total_count) * 100;
     const pct = job.running ? Math.max(doneRatio, ((job.current_index - 0.5) / job.total_count) * 100) : doneRatio;
     progressBar.style.width = `${Math.max(0, Math.min(100, pct))}%`;
   } else {
@@ -468,17 +574,39 @@ function renderJob(job) {
 
   const cancelBtn = $("btn-cancel-job");
   cancelBtn.classList.toggle("hidden", !job.running);
+  cancelBtn.disabled = job.step === "cancelling";
 
-  renderLogs(job.logs);
+  $("manual-callback-details").classList.toggle("hidden", !job.accepts_callback);
+  $("btn-submit-callback").disabled = !job.accepts_callback;
 
-  if (prevRunning !== job.running || prevEntryId !== job.current_entry_id) {
+  renderLogs(job, previousRun);
+  renderBatchDetails(job);
+
+  if (prevRunning !== job.running || prevEntryId !== job.current_entry_id ||
+      JSON.stringify(previousPending) !== JSON.stringify(job.pending_saves)) {
     renderAccounts();
   }
+}
+
+function renderStorage(storage) {
+  state.storage = storage;
+  const blocked = !!storage?.load_error;
+  $("storage-recovery").classList.toggle("hidden", !blocked);
+  $("storage-error").textContent = storage?.load_error || "";
+  $("storage-recovery").querySelector('[data-storage-action="restore_backup"]').hidden = !storage?.backup_available;
+  $("btn-save-config").disabled = blocked;
+  $("backup-export").classList.toggle("hidden", blocked);
+  $("backup-preview").disabled = blocked;
+  $("backup-import").disabled = blocked;
+  $("batch-import").disabled = blocked;
+  $("single-form").querySelector('button[type="submit"]').disabled = blocked;
+  $("batch-form").querySelector('button[type="submit"]').disabled = blocked;
 }
 
 async function refreshState() {
   const data = await apiFetch("/api/state");
   renderConfig(data.config);
+  renderStorage(data.storage);
   state.accounts = data.accounts || [];
   renderJob(data.job);
   renderAccounts();
@@ -490,39 +618,54 @@ async function refreshState() {
 async function refreshAccountsOnly() {
   const data = await apiFetch("/api/state");
   state.accounts = data.accounts || [];
+  renderStorage(data.storage);
   renderJob(data.job);
   renderAccounts();
 }
 
 function ensurePolling(active) {
-  if (active && !state.pollTimer) {
-    state.pollTimer = setInterval(async () => {
-      try {
-        const res = await apiFetch("/api/jobs/status");
-        const wasRunning = state.job?.running;
-        renderJob(res.job);
-        if (!res.job?.running) {
-          clearInterval(state.pollTimer);
-          state.pollTimer = null;
-          await refreshAccountsOnly();
-          if (wasRunning) {
-            if (res.job?.step === "done") {
-              showToast(`任务完成：成功 ${res.job.completed_count}，失败 ${res.job.failed_count}`, "ok");
-            } else if (res.job?.step === "error") {
-              showToast("任务执行失败，请查看运行日志", "err");
-            } else if (res.job?.step === "cancelled") {
-              showToast("任务已取消", "warn");
-            }
-          }
+  if (!active || state.pollTimer !== null) return;
+  let failures = 0;
+  const changed = new Set();
+  const poll = async () => {
+    try {
+      const before = new Map((state.job?.items || []).map((item) => [item.entry_id, item.status]));
+      const res = await apiFetch("/api/jobs/status?after_log_id=" + state.logCursor, {
+        signal: AbortSignal.timeout(8000),
+      });
+      renderJob(res.job);
+      for (const item of res.job.items || []) {
+        if (before.get(item.entry_id) !== item.status && !["running", "pending"].includes(item.status)) {
+          changed.add(item.entry_id);
         }
-      } catch {
-        // Ignore transient poll errors
       }
-    }, 1000);
-  } else if (!active && state.pollTimer) {
-    clearInterval(state.pollTimer);
-    state.pollTimer = null;
-  }
+      if (!res.job.running) {
+        await refreshAccountsOnly();
+        changed.clear();
+      } else if (changed.size) {
+        const updates = await Promise.all(Array.from(changed, async (id) => {
+          const data = await apiFetch("/api/accounts/" + encodeURIComponent(id), { signal: AbortSignal.timeout(8000) });
+          return [id, data.account];
+        }));
+        const byId = new Map(updates);
+        state.accounts = state.accounts.map((entry) => byId.get(entry.id) || entry);
+        changed.clear();
+        renderAccounts();
+      }
+      failures = 0;
+      $("job-poll-status").textContent = "";
+      if (!state.job?.running) {
+        state.pollTimer = null;
+        showToast(STEP_MAP[res.job.step]?.label || "批次结束", res.job.step === "done" ? "ok" : "warn");
+        return;
+      }
+    } catch {
+      failures++;
+      $("job-poll-status").textContent = "连接中断，状态可能延迟。正在重试。";
+    }
+    state.pollTimer = setTimeout(poll, failures ? Math.min(15000, 1000 * 2 ** failures) : 1000);
+  };
+  state.pollTimer = setTimeout(poll, 1000);
 }
 
 function buildConfigPayload() {
@@ -553,7 +696,12 @@ function openEditModal(entry) {
   $("edit-target-id").value = entry.target_account_id ?? "";
   $("edit-display-name").value = entry.display_name || "";
   $("edit-browser-proxy").value = entry.browser_proxy || "";
-  $("edit-sub2api-proxy").value = entry.sub2api_proxy_id ?? "";
+  const proxy = $("edit-sub2api-proxy");
+  const proxyId = String(entry.sub2api_proxy_id ?? "");
+  if (proxyId && !Array.from(proxy.options).some((item) => item.value === proxyId)) {
+    proxy.add(new Option("#" + proxyId + "（列表未加载）", proxyId));
+  }
+  proxy.value = proxyId;
   $("edit-modal").classList.remove("hidden");
 }
 
@@ -571,7 +719,125 @@ function updateBatchLineCount() {
   $("batch-line-count").textContent = `识别 ${lines} 个账号`;
 }
 
+async function copyCurrentTotp(id) {
+  if (!id) return;
+  try {
+    const current = await apiFetch("/api/accounts/" + encodeURIComponent(id) + "/totp");
+    await copyText(current.code, " 2FA 验证码");
+  } catch (err) {
+    showToast(err.message, "err");
+  }
+}
+
 function bindEvents() {
+  $("storage-recovery").addEventListener("click", async (e) => {
+    const button = e.target.closest("[data-storage-action]");
+    if (!button) return;
+    const action = button.dataset.storageAction;
+    if (action === "reset" && !window.confirm("重置将启用空配置和空账号列表，原状态文件将归档。继续吗？")) return;
+    const buttons = $("storage-recovery").querySelectorAll("[data-storage-action]");
+    buttons.forEach((item) => { item.disabled = true; });
+    setMsg("storage-msg", "正在恢复本地状态…");
+    try {
+      const res = await apiFetch("/api/storage/recover", { method: "POST", body: JSON.stringify({ action }) });
+      await refreshState();
+      showToast(res.archived_file ? `已恢复，原文件已归档为 ${res.archived_file}` : "已恢复本地状态");
+    } catch (err) {
+      setMsg("storage-msg", err.message, true);
+    } finally {
+      buttons.forEach((item) => { item.disabled = false; });
+    }
+  });
+
+  let backupPayload = null;
+  for (const id of ["backup-file", "backup-strategy", "backup-config"]) {
+    $(id).addEventListener("change", () => {
+      backupPayload = null;
+      $("backup-import").classList.add("hidden");
+      $("backup-msg").textContent = "";
+    });
+  }
+  for (const [id, preview] of [["backup-preview", true], ["backup-import", false]]) {
+    $(id).addEventListener("click", async () => {
+      const button = $(id);
+      const file = $("backup-file").files[0];
+      if (!file || (!preview && !backupPayload)) return;
+      button.disabled = true;
+      try {
+        const payload = preview ? {
+          backup: JSON.parse(await file.text()), strategy: $("backup-strategy").value,
+          restore_config: $("backup-config").checked,
+        } : backupPayload;
+        const result = await apiFetch("/api/storage/import", {
+          method: "POST", body: JSON.stringify({ ...payload, preview }),
+        });
+        $("backup-msg").textContent = (preview ? "预览" : "已导入") +
+          " · 新增 " + result.added + " · 覆盖 " + result.overwritten + " · 跳过 " + result.skipped +
+          (result.blocked.length ? " · 待处理账号 " + result.blocked.join("、") : "");
+        backupPayload = preview ? payload : null;
+        $("backup-import").classList.toggle("hidden", !preview);
+        if (!preview) await refreshState();
+      } catch (err) {
+        $("backup-msg").textContent = err.message;
+      } finally {
+        button.disabled = !!state.storage?.load_error;
+      }
+    });
+  }
+
+  const dialog = $("resolve-dialog");
+  $("resolve-cancel").addEventListener("click", () => dialog.close());
+  async function resolveResult(action) {
+    const id = dialog.dataset.entryId;
+    const accountId = Number($("resolve-account-id").value);
+    if (action === "confirm_written" && (!Number.isSafeInteger(accountId) || accountId < 1)) {
+      $("resolve-msg").textContent = "请填写正整数账号 ID。";
+      return;
+    }
+    $("resolve-written").disabled = true;
+    $("resolve-not-written").disabled = true;
+    try {
+      const data = await apiFetch("/api/accounts/" + encodeURIComponent(id) + "/result/resolve", {
+        method: "POST", body: JSON.stringify({ action, account_id: action === "confirm_written" ? accountId : null }),
+      });
+      state.reconcileMessages.delete(id);
+      dialog.close();
+      await refreshAccountsOnly();
+      setMsg("job-msg", data.job?.pending_saves?.[id]?.error || data.result.message,
+        !!data.job?.pending_saves?.[id]);
+    } catch (err) {
+      $("resolve-msg").textContent = err.message;
+    } finally {
+      $("resolve-written").disabled = false;
+      $("resolve-not-written").disabled = false;
+    }
+  }
+  $("resolve-not-written").addEventListener("click", () => resolveResult("mark_not_written"));
+  $("resolve-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    resolveResult("confirm_written");
+  });
+
+  for (const [id, action] of [
+    ["btn-skip-job", "skip"], ["btn-extend-wait", "extend-wait"],
+    ["btn-resume-job", "resume"], ["btn-retry-failed", "retry-failed"],
+  ]) {
+    $(id).addEventListener("click", async () => {
+      const button = $(id);
+      button.disabled = true;
+      try {
+        const data = await apiFetch("/api/jobs/" + action, { method: "POST" });
+        renderJob(data.job);
+        ensurePolling(data.job.running);
+        setMsg("job-msg", "");
+      } catch (err) {
+        setMsg("job-msg", err.message, true);
+      } finally {
+        button.disabled = false;
+      }
+    });
+  }
+
   $("toggle-key-vis").addEventListener("click", () => {
     const inp = $("cfg-api-key");
     const isPwd = inp.type === "password";
@@ -605,39 +871,56 @@ function bindEvents() {
     }
   });
 
-  $("btn-test-conn").addEventListener("click", async () => {
-    const btn = $("btn-test-conn");
-    btn.disabled = true;
-    setMsg("cfg-msg", "正在测试连接...");
+  let testedConfig = "";
+  async function testConnection(resources) {
+    const button = $("btn-test-conn");
+    if (button.disabled) return;
+    button.disabled = true;
+    const payload = buildConfigPayload();
+    const config = { base_url: payload.base_url, auth_mode: payload.auth_mode, api_key: payload.api_key };
+    const signature = JSON.stringify(config);
+    if (signature !== testedConfig) {
+      state.connectionResults = {};
+      state.groups = [];
+      state.proxies = [];
+      state.sub2apiAccounts = [];
+      testedConfig = signature;
+    }
+    setMsg("cfg-msg", "正在测试连接…");
     try {
-      const payload = buildConfigPayload();
-      await apiFetch("/api/config", { method: "PUT", body: JSON.stringify(payload) });
       const res = await apiFetch("/api/sub2api/test", {
-        method: "POST",
-        body: JSON.stringify({
-          base_url: payload.base_url,
-          auth_mode: payload.auth_mode,
-          api_key: payload.api_key,
-        }),
+        method: "POST", body: JSON.stringify({ ...config, ...(resources ? { resources } : {}) }),
       });
-      state.groups = res.groups || [];
-      state.proxies = res.proxies || [];
-      state.sub2apiAccounts = res.openai_accounts || [];
-      renderConfig(payload);
+      const labels = { groups: "分组", proxies: "代理", openai_accounts: "OpenAI 账号" };
+      Object.assign(state.connectionResults, res.resources);
+      if (res.resources.groups?.ok) state.groups = res.groups;
+      if (res.resources.proxies?.ok) state.proxies = res.proxies;
+      if (res.resources.openai_accounts?.ok) state.sub2apiAccounts = res.openai_accounts;
+      renderGroupChips(new Set(payload.default_group_ids));
+      renderProxySelects(payload.default_proxy_id ?? "");
       renderSub2APIAccountDatalist();
-      setConnPill(
-        `已连接 · ${state.groups.length} 分组 · ${state.proxies.length} 代理 · ${state.sub2apiAccounts.length} 账号`,
-        "pill-success"
-      );
-      setMsg("cfg-msg", "连接成功，已加载分组、代理与现有 OpenAI 账号");
-      showToast("Sub2API 连接成功", "ok");
+      $("connection-results").innerHTML = Object.entries(state.connectionResults).map(([resource, result]) =>
+        "<div class=\"resource-result\">" + labels[resource] + (result.ok ? " " + result.count + " 项 · 已完整加载" :
+          " · " + escapeHtml(result.error) + " <button type=\"button\" class=\"btn btn-ghost btn-xs\" data-resource=\"" +
+          resource + "\">重试" + labels[resource] + "</button>") + "</div>"
+      ).join("");
+      const results = Object.values(state.connectionResults);
+      const loaded = results.filter((result) => result.ok).length;
+      setConnPill(loaded === results.length ? "连接成功" : loaded ? "部分资源已加载" : "连接失败",
+        loaded === results.length ? "pill-success" : loaded ? "pill-warning" : "pill-danger");
+      setMsg("cfg-msg", "测试使用当前表单。可点击保存应用配置。");
     } catch (err) {
       setConnPill("连接失败", "pill-danger");
       setMsg("cfg-msg", err.message, true);
-      showToast(`连接失败: ${err.message}`, "err");
     } finally {
-      btn.disabled = false;
+      button.disabled = false;
     }
+  }
+
+  $("btn-test-conn").addEventListener("click", () => testConnection());
+  $("connection-results").addEventListener("click", (event) => {
+    const resource = event.target.closest("[data-resource]")?.dataset.resource;
+    if (resource) testConnection([resource]);
   });
 
   document.querySelectorAll(".tab-btn").forEach((btn) => {
@@ -681,27 +964,56 @@ function bindEvents() {
     }
   });
 
+  let batchPreviewPayload = null;
+  function batchPayload() {
+    return {
+      text: $("batch-text").value, mode: $("batch-mode").value,
+      sub2api_proxy_id: Number($("batch-sub2api-proxy").value) || null,
+    };
+  }
+  $("batch-form").addEventListener("input", () => {
+    batchPreviewPayload = null;
+    $("batch-import").classList.add("hidden");
+    $("batch-preview").replaceChildren();
+  });
   $("batch-form").addEventListener("submit", async (e) => {
     e.preventDefault();
-    setMsg("batch-msg", "");
-    const proxyRaw = $("batch-sub2api-proxy").value;
+    const payload = batchPayload();
     try {
-      const res = await apiFetch("/api/accounts/batch", {
-        method: "POST",
-        body: JSON.stringify({
-          text: $("batch-text").value,
-          mode: $("batch-mode").value,
-          sub2api_proxy_id: proxyRaw ? parseInt(proxyRaw, 10) : null,
-        }),
+      const result = await apiFetch("/api/accounts/batch/preview", {
+        method: "POST", body: JSON.stringify(payload),
+      });
+      if (JSON.stringify(payload) !== JSON.stringify(batchPayload())) return;
+      batchPreviewPayload = payload;
+      setMsg("batch-msg", "有效 " + result.valid.length + " 行 · 错误 " + result.errors.length +
+        " 行 · 略过 " + result.skipped.length + " 行 · 重复 " + result.duplicates.length + " 行");
+      const rows = [...result.errors, ...result.skipped].map((item) => "第 " + item.line + " 行 " + item.reason);
+      rows.push(...result.duplicates.map((item) => "第 " + item.line + " 行重复邮箱 " + item.email));
+      $("batch-preview").textContent = rows.join("\n");
+      $("batch-import").classList.toggle("hidden", !result.valid.length);
+    } catch (err) {
+      setMsg("batch-msg", err.message, true);
+    }
+  });
+  $("batch-import").addEventListener("click", async () => {
+    if (!batchPreviewPayload || JSON.stringify(batchPayload()) !== JSON.stringify(batchPreviewPayload)) return;
+    const button = $("batch-import");
+    button.disabled = true;
+    try {
+      const result = await apiFetch("/api/accounts/batch", {
+        method: "POST", body: JSON.stringify({ ...batchPreviewPayload, valid_only: true }),
       });
       $("batch-text").value = "";
       updateBatchLineCount();
-      setMsg("batch-msg", `成功导入 ${res.count} 个账号`);
-      showToast(`已批量导入 ${res.count} 个账号`, "ok");
+      $("batch-preview").replaceChildren();
+      setMsg("batch-msg", "已导入 " + result.count + " 个账号");
+      batchPreviewPayload = null;
+      button.classList.add("hidden");
       await refreshAccountsOnly();
     } catch (err) {
       setMsg("batch-msg", err.message, true);
-      showToast(err.message, "err");
+    } finally {
+      button.disabled = !!state.storage?.load_error;
     }
   });
 
@@ -744,8 +1056,45 @@ function bindEvents() {
     const action = btn.dataset.action;
     const id = btn.dataset.id;
 
+    if (action === "resolve") {
+      const entry = state.accounts.find((item) => item.id === id);
+      const result = entry ? accountOutcome(entry).result : null;
+      dialog.dataset.entryId = id;
+      $("resolve-account-id").value = result?.account_id || "";
+      $("resolve-hint").textContent = "请先在 Sub2API 核实 " + (entry?.email || "此账号") + " 的写入结果。";
+      $("resolve-account-id").parentElement.hidden = result?.stage !== "write";
+      $("resolve-written").hidden = result?.stage !== "write";
+      $("resolve-msg").textContent = state.reconcileMessages.get(id) || "";
+      dialog.showModal();
+      return;
+    }
+
+    if (["retry-save", "reconcile", "retry-scheduling"].includes(action)) {
+      btn.disabled = true;
+      setMsg("job-msg", "");
+      try {
+        const res = await apiFetch(`/api/accounts/${encodeURIComponent(id)}/result/${action}`, { method: "POST" });
+        if (action === "reconcile") state.reconcileMessages.delete(id);
+        await refreshAccountsOnly();
+        const pending = res.job?.pending_saves?.[id];
+        const message = pending ? `${res.result.message} ${pending.error}` : res.result.message;
+        setMsg("job-msg", message, !!pending);
+        showToast(message, pending ? "warn" : "ok");
+      } catch (err) {
+        if (action === "reconcile" && err.status === 409) {
+          state.reconcileMessages.set(id, err.message);
+          renderAccounts();
+        }
+        setMsg("job-msg", err.message, true);
+        showToast(err.message, "err");
+      } finally {
+        btn.disabled = false;
+      }
+      return;
+    }
+
     if (action === "copy-totp") {
-      await copyText(btn.dataset.code || "", " 2FA 验证码");
+      await copyCurrentTotp(id);
       return;
     }
 
@@ -758,7 +1107,7 @@ function bindEvents() {
         });
         renderJob(res.job);
         ensurePolling(true);
-        showToast("已启动独立 Chrome 窗口", "ok");
+        showToast("已启动登录任务", "ok");
       } catch (err) {
         setMsg("job-msg", err.message, true);
         showToast(err.message, "err");
@@ -819,6 +1168,7 @@ function bindEvents() {
   $("btn-submit-callback").addEventListener("click", async () => {
     setMsg("job-msg", "");
     const url = $("manual-callback-url").value.trim();
+    const job = state.job;
     if (!url) {
       showToast("请先粘贴回调 URL", "warn");
       return;
@@ -826,11 +1176,15 @@ function bindEvents() {
     try {
       const res = await apiFetch("/api/jobs/manual-callback", {
         method: "POST",
-        body: JSON.stringify({ callback_url: url }),
+        body: JSON.stringify({ callback_url: url, run_id: job?.run_id, item_id: job?.current_entry_id }),
       });
       $("manual-callback-url").value = "";
       renderJob(res.job);
-      showToast("已提交回调 URL，正在回写中转", "ok");
+      if (res.authorized) {
+        showToast("已接收当前授权回调", "ok");
+      } else {
+        showToast("当前授权已被拒绝，请查看运行日志", "warn");
+      }
     } catch (err) {
       setMsg("job-msg", err.message, true);
       showToast(err.message, "err");
@@ -844,10 +1198,10 @@ function bindEvents() {
     copyText(state.job?.helper?.password || "", "密码");
   });
   $("btn-copy-totp").addEventListener("click", () => {
-    copyText(state.job?.helper?.totp?.code || "", " 2FA 验证码");
+    copyCurrentTotp(state.job?.helper?.entry_id);
   });
   $("btn-copy-logs").addEventListener("click", () => {
-    const text = (state.job?.logs || []).join("\n");
+    const text = state.logEvents.map((event) => "[" + event.time + "] " + event.message).join("\n");
     if (!text) {
       showToast("暂无运行日志", "warn");
       return;

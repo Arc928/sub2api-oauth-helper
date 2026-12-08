@@ -3,18 +3,69 @@
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import partial
+from math import ceil
 import re
-from typing import Any, Optional
+from time import monotonic
+from typing import Any, AsyncIterator, Coroutine, Optional, TypeVar
 from urllib.parse import parse_qs, urlparse
+from uuid import uuid4
 
 from playwright.async_api import Browser, BrowserContext, Page, Route, async_playwright
 
-from app.models import AccountEntry, Sub2APIConfig
-from app.storage import StateStore
-from app.sub2api_client import Sub2APIClient, Sub2APIError
+from app.models import AccountEntry, BatchItem, BatchSnapshot, RunResult, Sub2APIConfig
+from app.storage import StateStore, StorageError
+from app.sub2api_client import OAUTH_OPERATION_KEY, Sub2APIClient, Sub2APIError, UncertainRemoteResult
 from app.totp_utils import generate_totp
+
+_DEFAULT_CALLBACK = "http://localhost:1455/auth/callback"
+T = TypeVar("T")
+
+
+class LoginCancelled(Exception):
+    """The user requested cancellation before an account write."""
+
+
+class LoginSkipped(LoginCancelled):
+    """The user skipped the current account."""
+
+
+def _callback_destination(url: str) -> tuple[str, str | None, int, str]:
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username is not None or parsed.fragment:
+        raise ValueError("请粘贴浏览器地址栏中的完整 OAuth 回调 URL。")
+    port = parsed.port if parsed.port is not None else (443 if parsed.scheme == "https" else 80)
+    return parsed.scheme, parsed.hostname, port, parsed.path
+
+
+@dataclass
+class CallbackSession:
+    run_id: str
+    entry_id: str
+    state: str
+    redirect_uri: str
+    future: asyncio.Future[tuple[str, str]]
+
+    def accept(self, url: str) -> bool:
+        if _callback_destination(url) != _callback_destination(self.redirect_uri):
+            raise ValueError("回调地址与当前授权会话的回调地址不一致。")
+        params = parse_qs(urlparse(url).query, keep_blank_values=True)
+        if params.get("state") != [self.state]:
+            raise ValueError("回调 state 与当前账号的授权会话不一致，请使用当前浏览器窗口的回调。")
+        if any(value.strip() for value in params.get("error", [])):
+            try:
+                parse_callback_url(url)
+            except ValueError as exc:
+                self.future.set_exception(exc)
+                return False
+        if len(params.get("code", ())) != 1:
+            raise ValueError("回调 URL 必须包含一个有效的 code 参数。")
+        self.future.set_result(parse_callback_url(url))
+        return True
 
 _CALLBACK_HTML = """<!doctype html>
 <html lang="zh-CN">
@@ -266,8 +317,8 @@ def parse_proxy_settings(proxy_url: str) -> Optional[dict[str, str]]:
     if not raw:
         return None
     parsed = urlparse(raw)
-    if not parsed.scheme or not parsed.hostname:
-        raise ValueError(f"本地浏览器代理格式无效: {raw}")
+    if parsed.scheme not in ("http", "https", "socks4", "socks5", "socks5h") or not parsed.hostname:
+        raise ValueError("本地浏览器代理格式无效，请填写 http:// 或 socks5:// 地址。")
     port = f":{parsed.port}" if parsed.port else ""
     server = f"{parsed.scheme}://{parsed.hostname}{port}"
     cfg: dict[str, str] = {"server": server}
@@ -283,7 +334,7 @@ class JobState:
     """In-memory snapshot of the currently running or most recent OAuth job."""
 
     running: bool = False
-    step: str = "idle"  # idle | launching | logging_in | waiting_user | exchanging | done | error | cancelled
+    step: str = "idle"
     waiting_reason: str = ""
     current_entry_id: str = ""
     current_email: str = ""
@@ -291,7 +342,16 @@ class JobState:
     total_count: int = 0
     completed_count: int = 0
     failed_count: int = 0
-    logs: list[str] = field(default_factory=list)
+    run_id: str = ""
+    cancelled_count: int = 0
+    skipped_count: int = 0
+    reconcile_count: int = 0
+    events: list[dict[str, Any]] = field(default_factory=list)
+    items: list[BatchItem] = field(default_factory=list)
+    missing_ids: list[str] = field(default_factory=list)
+    duplicate_ids: list[str] = field(default_factory=list)
+    blocked_ids: list[str] = field(default_factory=list)
+    login_stage: str = ""
 
 
 class OAuthJobManager:
@@ -302,19 +362,30 @@ class OAuthJobManager:
         self._state = JobState()
         self._task: Optional[asyncio.Task[None]] = None
         self._cancel_event = asyncio.Event()
-        self._manual_callback_future: Optional[asyncio.Future[str]] = None
+        self._callback: CallbackSession | None = None
+        self._interruptible_task: asyncio.Task[Any] | None = None
+        self._current_entry: AccountEntry | None = None
+        self._pending_saves: dict[str, tuple[RunResult, str]] = {}
+        self._maintenance = asyncio.Lock()
+        self._batch_base_url = ""
+        self._catalog: list[dict[str, Any]] | None = None
+        self._skip_requested = False
+        self._closing = False
+        self._log_id = 0
+        self._deadline: float | None = None
+        self._load_batch(store.get_batch())
 
     def _log(self, msg: str) -> None:
         ts = datetime.now().strftime("%H:%M:%S")
-        line = f"[{ts}] {msg}"
-        self._state.logs.append(line)
-        if len(self._state.logs) > 200:
-            self._state.logs = self._state.logs[-200:]
+        self._log_id += 1
+        self._state.events.append({"id": self._log_id, "time": ts, "message": msg})
+        if len(self._state.events) > 200:
+            del self._state.events[0]
 
-    def get_status(self) -> dict[str, Any]:
+    def get_status(self, after_log_id: int | None = None) -> dict[str, Any]:
         helper: Optional[dict[str, Any]] = None
-        if self._state.current_entry_id:
-            entry = self.store.get_account(self._state.current_entry_id)
+        if self._state.running:
+            entry = self._current_entry
             if entry is not None:
                 totp_info: Optional[dict[str, Any]] = None
                 if entry.totp_secret:
@@ -331,6 +402,12 @@ class OAuthJobManager:
                     "mode": entry.mode,
                     "target_account_id": entry.target_account_id,
                 }
+        events = self._state.events
+        logs_reset = after_log_id is not None and (
+            after_log_id > self._log_id or bool(events and after_log_id < events[0]["id"] - 1)
+        )
+        if after_log_id is not None and not logs_reset:
+            events = [event for event in events if event["id"] > after_log_id]
         return {
             "running": self._state.running,
             "step": self._state.step,
@@ -341,284 +418,717 @@ class OAuthJobManager:
             "total_count": self._state.total_count,
             "completed_count": self._state.completed_count,
             "failed_count": self._state.failed_count,
-            "logs": list(self._state.logs),
+            "logs": [f"[{event['time']}] {event['message']}" for event in events],
+            "events": list(events),
+            "log_cursor": self._log_id,
+            "logs_reset": logs_reset,
+            "items": [item.model_dump() for item in self._state.items],
+            "missing_ids": self._state.missing_ids,
+            "duplicate_ids": self._state.duplicate_ids,
+            "blocked_ids": self._state.blocked_ids,
+            "can_skip": self._interruptible_task is not None and not self._interruptible_task.done()
+                and not self._skip_requested
+                and not self._cancel_event.is_set(),
+            "login_stage": self._state.login_stage,
+            "wait_remaining_seconds": max(0, ceil(self._deadline - monotonic())) if self._deadline is not None else None,
+            "can_extend_wait": self._can_extend_wait(),
             "helper": helper,
+            "run_id": self._state.run_id,
+            "accepts_callback": self._accepts_manual_callback(),
+            "cancelled_count": self._state.cancelled_count,
+            "skipped_count": self._state.skipped_count,
+            "reconcile_count": self._state.reconcile_count,
+            "pending_saves": {
+                entry_id: {"result": result.model_dump(), "error": error}
+                for entry_id, (result, error) in self._pending_saves.items()
+            },
         }
 
     async def start(self, entry_ids: list[str]) -> None:
+        async with self._maintenance:
+            await self._start(entry_ids)
+
+    async def _start(self, entry_ids: list[str], *, retrying: bool = False, excluded: list[str] | None = None) -> None:
+        if self._closing:
+            raise RuntimeError("服务正在关闭，请重启后继续。")
         if self._state.running:
             raise RuntimeError("已有登录任务正在运行，请先等待完成或点击取消")
 
-        config = self.store.get_config()
+        def snapshot() -> tuple[Sub2APIConfig, list[AccountEntry]]:
+            self.store.require_writable()
+            return self.store.get_config(), self.store.list_accounts()
+
+        config, entries_snapshot = await self.store.run(snapshot)
         if not config.base_url or not config.api_key:
             raise ValueError("请先填写并保存 Sub2API 地址与管理员密钥 / Token")
 
-        entries: list[AccountEntry] = []
-        for eid in entry_ids:
-            entry = self.store.get_account(eid)
-            if entry is not None:
-                entries.append(entry)
+        by_id = {entry.id: entry for entry in entries_snapshot}
+        unique_ids = list(dict.fromkeys(entry_ids))
+        duplicate_ids = [eid for eid, count in Counter(entry_ids).items() if count > 1]
+        missing_ids = [eid for eid in unique_ids if eid not in by_id]
+        entries = [by_id[eid] for eid in unique_ids if eid in by_id]
+        blocked_ids = []
+        for entry in entries:
+            if entry.id in self._pending_saves or (entry.run_result and entry.run_result.status == "reconcile_required"):
+                if not retrying:
+                    raise RuntimeError(f"{entry.email} 有待保存或待核对的结果，请先在账号列表中处理。")
+                blocked_ids.append(entry.id)
+        entries = [entry for entry in entries if entry.id not in blocked_ids]
         if not entries:
-            raise ValueError("未找到选中的账号条目")
+            if blocked_ids:
+                raise RuntimeError("待执行条目有待保存或待核对结果，请先处理这些账号。")
+            raise ValueError(f"未找到可执行的账号条目。缺失 ID：{'、'.join(missing_ids) or '无'}")
+        blocked_ids.extend(excluded or [])
 
+        batch = BatchSnapshot(
+            run_id=uuid4().hex, base_url=config.base_url,
+            items=[BatchItem(entry_id=entry.id, email=entry.email) for entry in entries],
+            missing_ids=missing_ids, duplicate_ids=duplicate_ids, blocked_ids=blocked_ids,
+        )
+        await self.store.run(self.store.save_batch, batch)
+        if self._closing:
+            self._load_batch(batch)
+            raise RuntimeError("服务正在关闭。批次已保存，可在重启后继续。")
         self._cancel_event = asyncio.Event()
+        self._catalog = None
         self._state = JobState(
             running=True,
             step="launching",
             total_count=len(entries),
+            run_id=batch.run_id,
+            items=batch.items,
+            missing_ids=missing_ids, duplicate_ids=duplicate_ids, blocked_ids=blocked_ids,
         )
+        self._batch_base_url = batch.base_url
         self._log(f"开始执行 OAuth 登录任务，共 {len(entries)} 个账号")
-        self._task = asyncio.create_task(self._run_queue(entries))
+        self._task = asyncio.create_task(self._run_queue(entries, config))
+
+    def _load_batch(self, batch: BatchSnapshot | None) -> None:
+        self._state = JobState()
+        self._batch_base_url = ""
+        if batch is None:
+            return
+        self._batch_base_url = batch.base_url
+        self._state = JobState(
+            run_id=batch.run_id, items=batch.items, total_count=len(batch.items),
+            missing_ids=batch.missing_ids, duplicate_ids=batch.duplicate_ids, blocked_ids=batch.blocked_ids,
+        )
+        self._summarize_batch()
+        if any(item.status == "pending" for item in batch.items):
+            self._state.step = "interrupted"
+
+    async def recover_storage(self, action: str) -> dict[str, Any]:
+        async with self._maintenance:
+            self._require_idle()
+            result = await self.store.run(self.store.recover, action)
+            self._load_batch(await self.store.run(self.store.get_batch))
+            return result
+
+    async def retry_batch(self, *, pending_only: bool) -> None:
+        async with self._maintenance:
+            self._require_idle()
+            config = await self.store.run(self.store.get_config)
+            if self._batch_base_url and config.base_url != self._batch_base_url:
+                raise RuntimeError("请切回此批次使用的 Sub2API 地址再继续。")
+            statuses = {"pending"} if pending_only else {"pending", "error", "cancelled", "skipped"}
+            ids = [item.entry_id for item in self._state.items if item.status in statuses]
+            excluded = [item.entry_id for item in self._state.items if item.status == "reconcile_required"]
+            if not ids:
+                if excluded:
+                    raise RuntimeError("此批次有待核对结果，请先在账号列表中处理。")
+                raise ValueError("此批次没有可继续的账号。")
+            await self._start(ids, retrying=True, excluded=excluded)
+
+    async def skip(self) -> None:
+        if not self.get_status()["can_skip"]:
+            raise RuntimeError("当前没有可跳过的等待，已发出的请求需要等待回执。")
+        self._skip_requested = True
+        self._interruptible_task.cancel()
+        self._log("正在跳过当前账号。")
+
+    async def shutdown(self, timeout: float = 10) -> None:
+        self._closing = True
+        await self.cancel()
+        if self._task is None or self._task.done():
+            return
+        try:
+            await asyncio.wait_for(asyncio.shield(self._task), timeout)
+        except TimeoutError:
+            self._task.cancel()
+            await asyncio.wait({self._task}, timeout=1)
 
     async def cancel(self) -> None:
-        if not self._state.running:
+        if not self._state.running or self._cancel_event.is_set():
             return
         self._cancel_event.set()
-        if self._manual_callback_future and not self._manual_callback_future.done():
-            self._manual_callback_future.cancel()
-        self._log("收到取消指令，正在中止当前任务...")
+        self._state.step = "cancelling"
+        self._state.waiting_reason = ""
+        if self._interruptible_task is not None:
+            self._interruptible_task.cancel()
+        self._log("收到取消指令，正在停止登录或等待已发出请求的回执。")
 
-    def submit_manual_callback(self, callback_url: str) -> None:
-        if not self._state.running or self._manual_callback_future is None:
-            raise RuntimeError("当前没有正在等待 OAuth 回调的任务")
-        parse_callback_url(callback_url)
-        if not self._manual_callback_future.done():
-            self._manual_callback_future.set_result(callback_url.strip())
-            self._log("已收到手动提交的回调 URL，准备写入 Sub2API")
+    def _accepts_manual_callback(self) -> bool:
+        return (
+            self._state.running
+            and self._callback is not None
+            and not self._callback.future.done()
+            and not self._skip_requested
+            and self._state.step in ("logging_in", "waiting_user")
+        )
 
-    async def _run_queue(self, entries: list[AccountEntry]) -> None:
+    def submit_manual_callback(self, callback_url: str, run_id: str | None = None, item_id: str | None = None) -> bool:
+        session = self._callback
+        if (
+            session is None or not self._accepts_manual_callback()
+            or (run_id is not None and run_id != session.run_id)
+            or (item_id is not None and item_id != session.entry_id)
+        ):
+            raise RuntimeError("当前账号未在等待 OAuth 回调，或回调已经接收。")
+        accepted = session.accept(callback_url.strip())
+        if accepted:
+            self._log("已收到手动提交的回调 URL。")
+        else:
+            self._log("已收到本次授权的拒绝回调。")
+        return accepted
+
+    async def _interruptible(self, operation: Coroutine[Any, Any, T]) -> T:
+        try:
+            self._check_cancelled()
+        except LoginCancelled:
+            operation.close()
+            raise
+        self._interruptible_task = asyncio.create_task(operation)
+        try:
+            return await self._interruptible_task
+        except asyncio.CancelledError:
+            if not asyncio.current_task().cancelling():
+                if self._cancel_event.is_set():
+                    raise LoginCancelled() from None
+                if self._skip_requested:
+                    raise LoginSkipped() from None
+            raise
+        finally:
+            self._interruptible_task = None
+
+    async def _save_result(self, entry_id: str, result: RunResult) -> None:
+        call = partial(
+            self.store.record_run_result,
+            entry_id,
+            status=result.status,
+            message=result.message,
+            sub2api_account_id=result.account_id if result.stage == "written" else None,
+            result=result,
+        )
+        if await self.store.run(call) is None:
+            raise StorageError("找不到用于保存结果的本地账号条目。")
+        self._pending_saves.pop(entry_id, None)
+
+    async def _finish_result(self, entry_id: str, result: RunResult) -> None:
+        try:
+            await self._save_result(entry_id, result)
+        except StorageError as exc:
+            self._pending_saves[entry_id] = result, str(exc)
+            self._log(f"本地结果保存失败，可从账号列表补存。{exc}")
+        if result.run_id and result.run_id == self._state.run_id:
+            for item in self._state.items:
+                if item.entry_id == entry_id:
+                    item.status, item.message, item.account_id = result.status, result.message, result.account_id
+                    break
+            if not self._state.running:
+                self._summarize_batch()
+
+    def _summarize_batch(self) -> None:
+        counts = Counter(item.status for item in self._state.items)
+        self._state.completed_count = counts["success"]
+        self._state.failed_count = counts["error"]
+        self._state.cancelled_count = counts["cancelled"]
+        self._state.skipped_count = counts["skipped"]
+        self._state.reconcile_count = counts["reconcile_required"]
+        if counts["success"] == self._state.total_count:
+            self._state.step = "done"
+        elif self._closing and counts["pending"]:
+            self._state.step = "interrupted"
+        elif counts["reconcile_required"]:
+            self._state.step = "reconcile_required"
+        elif counts["success"] or counts["skipped"]:
+            self._state.step = "partial"
+        elif counts["cancelled"] or self._cancel_event.is_set():
+            self._state.step = "cancelled"
+        elif counts["pending"]:
+            self._state.step = "interrupted"
+        else:
+            self._state.step = "error"
+
+    async def _persist_batch(self) -> None:
+        batch = BatchSnapshot(
+            run_id=self._state.run_id, base_url=self._batch_base_url,
+            step=self._state.step, items=[item.model_copy() for item in self._state.items],
+            missing_ids=self._state.missing_ids, duplicate_ids=self._state.duplicate_ids,
+            blocked_ids=self._state.blocked_ids,
+        )
+        try:
+            await self.store.run(self.store.save_batch, batch)
+        except StorageError as exc:
+            self._log(f"批次进度无法保存：{exc}")
+
+    async def _run_queue(self, entries: list[AccountEntry], config: Sub2APIConfig) -> None:
         try:
             for idx, entry in enumerate(entries, start=1):
                 if self._cancel_event.is_set():
-                    self._state.step = "cancelled"
                     break
 
+                self._current_entry = entry
+                self._skip_requested = False
+                self._state.items[idx - 1].status = "running"
                 self._state.current_index = idx
                 self._state.current_entry_id = entry.id
                 self._state.current_email = entry.email
                 self._state.waiting_reason = ""
+                self._state.login_stage = ""
 
                 try:
-                    config = self.store.get_config()
-                    account_id, message = await self._process_single(entry, config)
-                    self.store.record_run_result(
-                        entry.id,
-                        status="success",
-                        message=message,
-                        sub2api_account_id=account_id,
-                    )
-                    self._state.completed_count += 1
-                    self._log(f"✅ {entry.email}: {message}")
-                except asyncio.CancelledError:
-                    self.store.record_run_result(
-                        entry.id,
-                        status="cancelled",
-                        message="已手动取消",
-                    )
-                    self._state.step = "cancelled"
-                    self._log(f"⏹ {entry.email}: 任务已取消")
-                    break
+                    result = await self._process_single(entry, config)
+                except LoginSkipped:
+                    result = RunResult(status="skipped", message="已跳过当前账号。")
+                except LoginCancelled:
+                    if self._closing:
+                        self._state.items[idx - 1].status = "pending"
+                        break
+                    result = RunResult(status="cancelled", message="已取消登录。")
                 except Exception as exc:
-                    err_msg = str(exc) or exc.__class__.__name__
-                    self.store.record_run_result(
-                        entry.id,
-                        status="error",
-                        message=err_msg,
-                    )
+                    result = RunResult(status="error", message=str(exc) or type(exc).__name__)
+                result.run_id = self._state.run_id
+                await self._finish_result(entry.id, result)
+                if result.status == "success":
+                    self._state.completed_count += 1
+                    icon = "✅"
+                elif result.status == "cancelled":
+                    self._state.cancelled_count += 1
+                    icon = "⏹"
+                elif result.status == "reconcile_required":
+                    self._state.reconcile_count += 1
+                    icon = "⏸"
+                elif result.status == "skipped":
+                    self._state.skipped_count += 1
+                    icon = "⏭"
+                else:
                     self._state.failed_count += 1
-                    self._log(f"❌ {entry.email}: {err_msg}")
-
-            if self._cancel_event.is_set():
-                self._state.step = "cancelled"
-            elif self._state.failed_count > 0 and self._state.completed_count == 0:
-                self._state.step = "error"
-            else:
-                self._state.step = "done"
+                    icon = "❌"
+                self._log(f"{icon} {entry.email}: {result.message}")
+                await self._persist_batch()
         finally:
-            self._manual_callback_future = None
-            self._state.running = False
+            self._callback = None
+            self._current_entry = None
             self._state.waiting_reason = ""
+            self._state.login_stage = ""
+            self._deadline = None
+            self._summarize_batch()
+            try:
+                await self._persist_batch()
+            finally:
+                self._state.running = False
             self._log("任务队列执行结束")
 
-    async def _resolve_target_account_id(
-        self,
-        client: Sub2APIClient,
-        entry: AccountEntry,
-    ) -> tuple[str, Optional[int]]:
-        """Determine whether to reauthorize an existing account or create a new one."""
+    @staticmethod
+    def _verify_target_email(target: dict[str, Any], email: str) -> None:
+        emails = Sub2APIClient.account_emails(target)
+        if emails and emails != {email.strip().casefold()}:
+            raise Sub2APIError(
+                f"目标账号 #{target['id']} 的邮箱（{'、'.join(sorted(emails))}）与 {email} 不符。"
+            )
+
+    async def _resolve_target_account_id(self, client: Sub2APIClient, entry: AccountEntry) -> int | None:
         if entry.mode == "create":
-            return "create", None
-
-        if entry.mode == "reauth":
-            if entry.target_account_id:
-                return "reauth", entry.target_account_id
-            found = await client.find_openai_account_by_email(entry.email)
-            if not found or not found.get("id"):
-                raise Sub2APIError(
-                    f"模式为“重登现有账号”，但未填写账号 ID 且未在 Sub2API 中匹配到 {entry.email}"
-                )
-            return "reauth", int(found["id"])
-
-        # smart mode
-        if entry.target_account_id:
-            return "reauth", entry.target_account_id
-        found = await client.find_openai_account_by_email(entry.email)
-        if found and found.get("id"):
-            return "reauth", int(found["id"])
-        return "create", None
-
-    async def _process_single(
-        self,
-        entry: AccountEntry,
-        config: Sub2APIConfig,
-    ) -> tuple[Optional[int], str]:
-        async with Sub2APIClient(
-            base_url=config.base_url,
-            auth_mode=config.auth_mode,
-            api_key=config.api_key,
-        ) as client:
-            return await self._process_single_with_client(client, entry, config)
-
-    async def _process_single_with_client(
-        self,
-        client: Sub2APIClient,
-        entry: AccountEntry,
-        config: Sub2APIConfig,
-    ) -> tuple[Optional[int], str]:
-        self._state.step = "launching"
-        self._log(f"[{entry.email}] 正在检查 Sub2API 目标账号并申请授权链接...")
-        action, resolved_account_id = await self._resolve_target_account_id(client, entry)
-
-        effective_proxy_id = (
-            entry.sub2api_proxy_id
-            if entry.sub2api_proxy_id is not None
-            else config.default_proxy_id
-        )
-        auth_data = await client.generate_openai_auth_url(proxy_id=effective_proxy_id)
-        auth_url = auth_data["auth_url"]
-        session_id = auth_data["session_id"]
-        expected_state = auth_data["state"]
-
-        if action == "reauth":
-            self._log(f"[{entry.email}] 已匹配 Sub2API 账号 #{resolved_account_id}，准备启动隔离 Chrome 窗口")
-        else:
-            self._log(f"[{entry.email}] 未匹配到现有账号，完成后将创建新账号")
-
-        browser_proxy_str = entry.browser_proxy.strip() or config.local_browser_proxy.strip()
-        proxy_cfg = parse_proxy_settings(browser_proxy_str)
-
-        loop = asyncio.get_running_loop()
-        callback_future: asyncio.Future[str] = loop.create_future()
-        self._manual_callback_future = callback_future
-
-        async with async_playwright() as p:
-            browser = await self._launch_visible_browser(p)
-            context: Optional[BrowserContext] = None
-            try:
-                ctx_kwargs: dict[str, Any] = {}
-                if proxy_cfg is not None:
-                    ctx_kwargs["proxy"] = proxy_cfg
-                context = await browser.new_context(**ctx_kwargs)
-
-                async def handle_callback(route: Route) -> None:
-                    req_url = route.request.url
-                    if not callback_future.done():
-                        callback_future.set_result(req_url)
-                    await route.fulfill(
-                        status=200,
-                        content_type="text/html; charset=utf-8",
-                        body=_CALLBACK_HTML,
-                    )
-
-                await context.route("**/auth/callback*", handle_callback)
-                page = await context.new_page()
-
-                def on_frame_navigated(frame: Any) -> None:
-                    if frame == page.main_frame:
-                        url = frame.url or ""
-                        if "/auth/callback" in url and "code=" in url and not callback_future.done():
-                            callback_future.set_result(url)
-
-                page.on("framenavigated", on_frame_navigated)
-
-                self._state.step = "logging_in"
-                self._log(f"[{entry.email}] 已打开独立 Chrome 窗口，正在加载 OpenAI 授权页面...")
-                await page.goto(auth_url, wait_until="domcontentloaded", timeout=60_000)
-
-                callback_url = await self._wait_and_assist_login(
-                    page=page,
-                    entry=entry,
-                    auto_fill=config.auto_fill_credentials,
-                    auto_confirm_consent=config.auto_confirm_workspace_consent,
-                    callback_future=callback_future,
-                )
-            finally:
-                if context is not None:
-                    try:
-                        await context.close()
-                    except Exception:
-                        pass
-                try:
-                    await browser.close()
-                except Exception:
-                    pass
-
-        code, state = parse_callback_url(callback_url)
-        if state != expected_state:
-            raise Sub2APIError("回调中的 state 与本次授权会话不一致，请重试")
-
-        self._state.step = "exchanging"
-        self._state.waiting_reason = ""
-        self._log(f"[{entry.email}] 已捕获授权回调，正在提交到 Sub2API...")
-
-        if action == "reauth" and resolved_account_id is not None:
-            token_info = await client.exchange_openai_code(
-                session_id=session_id,
-                code=code,
-                state=state,
-                proxy_id=effective_proxy_id,
-            )
-            updated = await client.apply_oauth_credentials(
-                resolved_account_id,
-                token_info,
-                enable_schedulable=config.enable_schedulable_after_reauth,
-            )
-            warn = updated.get("_schedulable_warning")
-            msg = f"重登成功并更新账号 #{resolved_account_id}"
-            if warn:
-                msg += f"（凭据已更新，但开启调度提示: {warn}）"
-            return resolved_account_id, msg
-
-        effective_groups = entry.group_ids or config.default_group_ids
-        effective_concurrency = (
-            entry.concurrency if entry.concurrency is not None else config.default_concurrency
-        )
-        effective_priority = (
-            entry.priority if entry.priority is not None else config.default_priority
-        )
-        effective_name = entry.display_name.strip() or entry.email
-
-        created = await client.create_account_from_oauth(
-            session_id=session_id,
-            code=code,
-            state=state,
-            name=effective_name,
-            proxy_id=effective_proxy_id,
-            concurrency=effective_concurrency,
-            priority=effective_priority,
-            group_ids=effective_groups,
-        )
-        new_id = created.get("id")
-        new_id_int = int(new_id) if isinstance(new_id, (int, float)) else None
-        suffix = f" #{new_id_int}" if new_id_int else ""
-        return new_id_int, f"登录成功并已在 Sub2API 创建新账号{suffix}"
+            return None
+        target_id = entry.target_account_id
+        if target_id is None:
+            if self._catalog is None:
+                self._catalog = await client.list_openai_accounts(page_size=200)
+            found = client.match_account_email(self._catalog, entry.email)
+            if found is not None:
+                target_id = found["id"]
+            elif entry.mode == "reauth":
+                raise Sub2APIError(f"找不到邮箱 {entry.email} 对应的 OpenAI OAuth 账号，请指定目标账号 ID。")
+        if target_id is not None:
+            target = await client.get_openai_account(target_id)
+            self._verify_target_email(target, entry.email)
+        return target_id
 
     @staticmethod
-    async def _launch_visible_browser(playwright_obj: Any) -> Browser:
+    def _client(config: Sub2APIConfig) -> Sub2APIClient:
+        return Sub2APIClient(config.base_url, config.auth_mode, config.api_key)
+
+    async def _process_single(self, entry: AccountEntry, config: Sub2APIConfig) -> RunResult:
+        self._state.step = "launching"
+        self._log(f"[{entry.email}] 正在检查目标账号并申请授权链接。")
+        proxy_id = entry.sub2api_proxy_id if entry.sub2api_proxy_id is not None else config.default_proxy_id
+        parse_proxy_settings(entry.browser_proxy.strip() or config.local_browser_proxy.strip())
+        async with self._client(config) as client:
+            account_id = await self._interruptible(self._resolve_target_account_id(client, entry))
+            auth = await self._interruptible(client.generate_openai_auth_url(proxy_id=proxy_id))
+            code, state = await self._interruptible(self._login_in_browser(entry, config, auth))
+            return await self._write_oauth_result(client, entry, config, auth["session_id"], code, state, account_id, proxy_id)
+
+    async def _login_in_browser(
+        self, entry: AccountEntry, config: Sub2APIConfig, auth: dict[str, str]
+    ) -> tuple[str, str]:
+        proxy = parse_proxy_settings(entry.browser_proxy.strip() or config.local_browser_proxy.strip())
+        auth_url = auth["auth_url"]
+        redirect_uri = parse_qs(urlparse(auth_url).query).get("redirect_uri", [_DEFAULT_CALLBACK])[0]
+        destination = _callback_destination(redirect_uri)
+        future = asyncio.get_running_loop().create_future()
+        session = CallbackSession(self._state.run_id, entry.id, auth["state"], redirect_uri, future)
+
+        def is_callback(url: str) -> bool:
+            try:
+                return _callback_destination(url) == destination
+            except ValueError:
+                return False
+
+        async def handle_callback(route: Route) -> None:
+            status, body = 409, "此授权会话已结束或已接收回调。"
+            if (
+                self._callback is session
+                and not future.done()
+                and not self._cancel_event.is_set()
+                and not self._skip_requested
+            ):
+                try:
+                    accepted = session.accept(route.request.url)
+                except ValueError:
+                    status, body = 400, "该回调与当前授权会话不匹配，请使用当前会话的回调。"
+                else:
+                    status = 200 if accepted else 400
+                    body = _CALLBACK_HTML if accepted else "当前授权已被拒绝，请返回控制台查看原因。"
+            await route.fulfill(status=status, content_type="text/html; charset=utf-8", body=body)
+
+        try:
+            self._state.login_stage = "launching_browser"
+            async with async_playwright() as p:
+                browser = await self._launch_visible_browser(p)
+                context: BrowserContext | None = None
+                try:
+                    context = await browser.new_context(**({"proxy": proxy} if proxy else {}))
+                    await context.route(is_callback, handle_callback)
+                    page = await context.new_page()
+                    self._callback = session
+                    self._state.step = "logging_in"
+                    self._state.login_stage = "loading_page"
+                    self._log(f"[{entry.email}] 已打开独立浏览器窗口。")
+                    try:
+                        await page.goto(auth_url, wait_until="domcontentloaded", timeout=60_000)
+                    except Exception as exc:
+                        if not future.done():
+                            raise RuntimeError(f"打开授权页面失败（加载页面）：{type(exc).__name__}。") from exc
+                    return await self._wait_and_assist_login(
+                        page=page,
+                        entry=entry,
+                        auto_fill=config.auto_fill_credentials,
+                        auto_confirm_consent=config.auto_confirm_workspace_consent,
+                        callback_future=future,
+                    )
+                finally:
+                    self._callback = None
+                    if context is not None:
+                        try:
+                            await context.close()
+                        except Exception as exc:
+                            self._log(f"关闭浏览器上下文失败（{type(exc).__name__}）。")
+                    try:
+                        await browser.close()
+                    except Exception as exc:
+                        self._log(f"关闭浏览器失败（{type(exc).__name__}）。")
+        finally:
+            self._deadline = None
+            if future.done() and not future.cancelled():
+                future.exception()
+            elif not future.done():
+                future.cancel()
+
+    async def _write_oauth_result(
+        self,
+        client: Sub2APIClient,
+        entry: AccountEntry,
+        config: Sub2APIConfig,
+        session_id: str,
+        code: str,
+        state: str,
+        account_id: int | None,
+        proxy_id: int | None,
+    ) -> RunResult:
+        self._check_cancelled()
+        self._state.step = "exchanging"
+        self._state.waiting_reason = ""
+        result = RunResult(
+            status="reconcile_required",
+            message="授权码兑换结果待核对。",
+            stage="exchange",
+            operation_id=uuid4().hex,
+            run_id=self._state.run_id,
+            email=entry.email,
+            base_url=config.base_url,
+            account_id=account_id,
+            scheduling="pending" if account_id and config.enable_schedulable_after_reauth else "not_requested",
+        )
+        try:
+            await self._save_result(entry.id, result)
+            self._check_cancelled()
+            self._log(f"[{entry.email}] 已捕获回调，正在兑换授权码。")
+            token_info = await client.exchange_openai_code(
+                session_id=session_id, code=code, state=state, proxy_id=proxy_id
+            )
+            result.stage = "exchanged"
+            self._log(f"[{entry.email}] 已兑换授权码。")
+            self._check_cancelled()
+            oauth_email = token_info.get("email")
+            if not isinstance(oauth_email, str) or oauth_email.strip().casefold() != entry.email.strip().casefold():
+                raise Sub2APIError(f"授权邮箱与本地账号 {entry.email} 不符或缺失，请在浏览器中使用该账号重新授权。")
+            if account_id is not None:
+                target = await self._interruptible(client.get_openai_account(account_id))
+                self._verify_target_email(target, entry.email)
+                creds = target.get("credentials")
+                for key in ("chatgpt_user_id", "chatgpt_account_id", "organization_id"):
+                    stored_id = creds.get(key) if isinstance(creds, dict) else None
+                    if stored_id and token_info.get(key) and stored_id != token_info[key]:
+                        raise Sub2APIError(f"授权身份与目标 #{account_id} 的 {key} 不符，请核对登录账号和工作区。")
+            result.stage = "write"
+            result.message = "Sub2API 写入结果待核对。"
+            await self._save_result(entry.id, result)
+            self._check_cancelled()
+            if account_id is not None:
+                await client.apply_oauth_credentials(
+                    account_id, token_info, enable_schedulable=False, operation_id=result.operation_id
+                )
+            else:
+                result.account_id = await client.create_openai_account(
+                    token_info,
+                    operation_id=result.operation_id,
+                    name=entry.display_name.strip() or entry.email,
+                    proxy_id=proxy_id,
+                    concurrency=entry.concurrency if entry.concurrency is not None else config.default_concurrency,
+                    priority=entry.priority if entry.priority is not None else config.default_priority,
+                    group_ids=entry.group_ids or config.default_group_ids,
+                )
+                if self._catalog is not None:
+                    self._catalog.append({"id": result.account_id, "email": entry.email, "name": entry.display_name or entry.email})
+        except LoginSkipped:
+            result.status = "skipped"
+            result.message = "已跳过当前账号，未发送账号写入请求。"
+            return result
+        except UncertainRemoteResult as exc:
+            if result.stage == "write" and account_id is None:
+                self._catalog = None
+            result.message = f"{result.message} {exc.message}"
+            return result
+        except LoginCancelled:
+            result.status = "cancelled"
+            if result.stage == "write":
+                result.stage = "exchanged"
+            result.message = "已取消，未发送账号写入请求。"
+            return result
+        except (Sub2APIError, StorageError) as exc:
+            result.status = "error"
+            result.message = str(exc)
+            return result
+
+        result.stage = "written"
+        result.status = "success"
+        result.message = (
+            f"凭据已更新 #{result.account_id}" if account_id is not None else f"已创建 Sub2API 账号 #{result.account_id}"
+        )
+        if result.scheduling == "pending":
+            if self._cancel_event.is_set():
+                result.message += "，调度待开启。"
+            else:
+                await self._enable_scheduling(client, result)
+        return result
+
+    def _check_cancelled(self) -> None:
+        if self._cancel_event.is_set():
+            raise LoginCancelled()
+        if self._skip_requested:
+            raise LoginSkipped()
+
+    async def _enable_scheduling(self, client: Sub2APIClient, result: RunResult) -> None:
+        assert result.account_id is not None
+        try:
+            await client.enable_account_scheduling(result.account_id)
+        except Sub2APIError as exc:
+            result.message += f"，调度待开启（{exc.message}）。"
+        else:
+            result.scheduling = "enabled"
+            result.message += "，调度已开启。"
+
+    def _require_idle(self) -> None:
+        if self._state.running:
+            raise RuntimeError("请等待当前登录批次结束。")
+
+    @asynccontextmanager
+    async def account_change(self, entry_id: str, *, deleting: bool = False) -> AsyncIterator[None]:
+        async with self._maintenance:
+            self._require_idle()
+            if deleting:
+                entry = await self.store.run(self.store.get_account, entry_id)
+                if entry_id in self._pending_saves or (
+                    entry and entry.run_result and entry.run_result.status == "reconcile_required"
+                ):
+                    raise RuntimeError("请先处理该账号待保存或待核对的结果。")
+            yield
+
+    async def _get_saved_result(self, entry_id: str) -> RunResult:
+        entry = await self.store.run(self.store.get_account, entry_id)
+        if entry is None:
+            raise KeyError("账号条目不存在")
+        if entry_id in self._pending_saves:
+            raise RuntimeError("请先补存当前账号的本地结果。")
+        if entry.run_result is None:
+            raise RuntimeError("当前账号没有待处理的运行结果。")
+        return entry.run_result
+
+    async def retry_result_save(self, entry_id: str) -> RunResult:
+        async with self._maintenance:
+            self._require_idle()
+            pending = self._pending_saves.get(entry_id)
+            if pending is None:
+                raise RuntimeError("当前账号没有待补存的结果。")
+            try:
+                await self._save_result(entry_id, pending[0])
+            except StorageError as exc:
+                self._pending_saves[entry_id] = pending[0], str(exc)
+                raise
+            return pending[0]
+
+    async def _maintenance_config(self, result: RunResult) -> Sub2APIConfig:
+        await self.store.run(self.store.require_writable)
+        config = await self.store.run(self.store.get_config)
+        if config.base_url != result.base_url:
+            raise RuntimeError("请切回本次运行使用的 Sub2API 地址后重试。")
+        return config
+
+    async def reconcile_result(self, entry_id: str) -> RunResult:
+        async with self._maintenance:
+            self._require_idle()
+            result = await self._get_saved_result(entry_id)
+            if result.status != "reconcile_required":
+                raise RuntimeError("当前账号没有待核对的远端结果。")
+            config = await self._maintenance_config(result)
+            async with self._client(config) as client:
+                await self._reconcile_remote(client, result)
+            await self._finish_result(entry_id, result)
+            return result
+
+    async def _reconcile_remote(self, client: Sub2APIClient, result: RunResult) -> None:
+        candidates = []
+        confirmed = []
+        detail_errors = []
+        if result.account_id is not None:
+            try:
+                account = await client.get_openai_account(result.account_id)
+            except Sub2APIError as exc:
+                if exc.status_code != 404:
+                    raise
+                account = None
+            if account is not None:
+                candidates = [account]
+                if self._has_operation(account, result.operation_id):
+                    confirmed.append(account)
+        else:
+            accounts = await client.list_openai_accounts(page_size=200)
+            candidates = [
+                item for item in accounts
+                if self._has_operation(item, result.operation_id)
+                or result.email.strip().casefold() in client.account_emails(item)
+            ]
+            for item in candidates[:20]:
+                try:
+                    account = await client.get_openai_account(item["id"])
+                except Sub2APIError as exc:
+                    if exc.status_code != 404:
+                        detail_errors.append(item["id"])
+                    continue
+                if self._has_operation(account, result.operation_id):
+                    confirmed.append(account)
+        if result.stage == "exchange":
+            result.status = "error"
+            result.message = "已检查远端账号。兑换响应丢失时本工具尚未提交账号写入，请重新授权。"
+            return
+        if len(confirmed) != 1 or len(candidates) > 20 or detail_errors:
+            summary = "、".join(f"#{item['id']} {item.get('name') or '未命名'}" for item in candidates[:20])
+            if len(candidates) > 20:
+                summary += f"（共 {len(candidates)} 个，已核查前 20 个）"
+            reason = "多个账号包含本次写入标识" if len(confirmed) > 1 else "无法自动确认本次写入"
+            if detail_errors:
+                reason += f"（读取详情失败：{'、'.join(f'#{account_id}' for account_id in detail_errors)}）"
+            raise Sub2APIError(f"{reason}。远端候选：{summary or '无'}。请在 Sub2API 核实后人工确认。", 409)
+        self._confirm_written(result, confirmed[0], "已核对")
+
+    def _confirm_written(self, result: RunResult, account: dict[str, Any], source: str) -> None:
+        self._verify_target_email(account, result.email)
+        result.account_id = account["id"]
+        result.stage = "written"
+        result.status = "success"
+        if result.scheduling == "pending" and account.get("schedulable") is True:
+            result.scheduling = "enabled"
+        result.message = f"{source} Sub2API 账号 #{result.account_id} 的写入。"
+        if result.scheduling == "pending":
+            result.message += "调度待开启。"
+
+    async def resolve_result(self, entry_id: str, action: str, account_id: int | None) -> RunResult:
+        async with self._maintenance:
+            self._require_idle()
+            result = await self._get_saved_result(entry_id)
+            if result.status != "reconcile_required":
+                raise RuntimeError("当前账号没有待核对的远端结果。")
+            if action == "mark_not_written":
+                result.status = "error"
+                result.stage = "exchanged" if result.stage == "write" else result.stage
+                result.scheduling = "not_requested"
+                result.message = "已人工确认未写入，可重新授权。"
+            else:
+                if account_id is None:
+                    raise ValueError("请填写在 Sub2API 中核实的账号 ID。")
+                if result.stage != "write" or (result.account_id and result.account_id != account_id):
+                    raise ValueError("请确认本次写入的目标账号 ID。")
+                config = await self._maintenance_config(result)
+                async with self._client(config) as client:
+                    account = await client.get_openai_account(account_id)
+                self._confirm_written(result, account, "已人工确认")
+            await self._finish_result(entry_id, result)
+            return result
+
+    @staticmethod
+    def _has_operation(account: dict[str, Any], operation_id: str) -> bool:
+        extra = account.get("extra")
+        return bool(operation_id and isinstance(extra, dict) and extra.get(OAUTH_OPERATION_KEY) == operation_id)
+
+    async def retry_scheduling(self, entry_id: str) -> RunResult:
+        async with self._maintenance:
+            self._require_idle()
+            result = await self._get_saved_result(entry_id)
+            if result.stage != "written" or result.account_id is None or result.scheduling != "pending":
+                raise RuntimeError("当前账号没有待开启的调度。")
+            config = await self._maintenance_config(result)
+            async with self._client(config) as client:
+                account = await client.get_openai_account(result.account_id)
+                self._verify_target_email(account, result.email)
+                if not client.account_emails(account) and not self._has_operation(account, result.operation_id):
+                    raise Sub2APIError("无法确认目标账号的邮箱或操作标识，请在 Sub2API 中核对。", 409)
+                if account.get("schedulable") is not True:
+                    await client.enable_account_scheduling(result.account_id)
+            result.scheduling = "enabled"
+            result.message = f"凭据已更新 #{result.account_id}，调度已开启。"
+            await self._finish_result(entry_id, result)
+            return result
+
+    async def _launch_visible_browser(self, playwright_obj: Any) -> Browser:
         try:
             return await playwright_obj.chromium.launch(channel="chrome", headless=False)
-        except Exception:
-            return await playwright_obj.chromium.launch(headless=False)
+        except Exception as exc:
+            self._log(f"Chrome 启动失败（{type(exc).__name__}），正在尝试 Chromium。")
+            try:
+                return await playwright_obj.chromium.launch(headless=False)
+            except Exception as fallback:
+                raise RuntimeError("无法启动浏览器，请安装 Chrome 或执行 uv run playwright install chromium。") from fallback
 
     @staticmethod
     async def _has_human_verification(page: Page) -> bool:
@@ -655,6 +1165,15 @@ class OAuthJobManager:
         allow_generic_submit: bool = False,
     ) -> Optional[tuple[Any, str]]:
         """Find a visible, enabled primary confirmation/submit button."""
+        if not hasattr(page, "locator"):
+            if allow_generic_submit:
+                submit = await OAuthJobManager._first_visible(
+                    page,
+                    'button[type="submit"], button:has-text("Continue"), button:has-text("继续")',
+                )
+                if submit is not None:
+                    return submit, "submit"
+            return None
         selectors = (
             'button[type="submit"], input[type="submit"]',
             'button, [role="button"]',
@@ -707,6 +1226,15 @@ class OAuthJobManager:
                 await asyncio.sleep(retry_delay)
         return False
 
+    def _can_extend_wait(self) -> bool:
+        return self._accepts_manual_callback() and self._state.step == "waiting_user" and self._deadline is not None
+
+    def extend_wait(self) -> None:
+        if not self._can_extend_wait():
+            raise RuntimeError("当前没有可延长的人工等待。")
+        self._deadline += 180
+        self._log("当前人工等待已延长 180 秒。")
+
     async def _wait_and_assist_login(
         self,
         *,
@@ -714,237 +1242,156 @@ class OAuthJobManager:
         entry: AccountEntry,
         auto_fill: bool,
         auto_confirm_consent: bool = True,
-        callback_future: asyncio.Future[str],
+        callback_future: asyncio.Future[Any],
         poll_interval: float = 1.0,
         confirm_grace_seconds: float = 3.5,
-    ) -> str:
-        email_filled = False
-        password_filled = False
-        totp_filled = False
+    ) -> Any:
+        attempted: dict[str, str] = {}
         clicked_confirm_pages: list[tuple[str, str]] = []
         last_confirm_click_at = 0.0
         confirm_error_count = 0
         missing_confirm_fp: Optional[tuple[str, str]] = None
         missing_confirm_ticks = 0
-        last_reason = ""
-        deadline = asyncio.get_running_loop().time() + 300.0
+        self._deadline = monotonic() + 300
+        last_hint = ""
         post_click_delay = max(poll_interval, min(1.2, poll_interval * 1.2))
         submit_retry_delay = min(0.25, poll_interval)
 
-        def set_waiting(reason: str) -> None:
-            nonlocal last_reason
-            self._state.step = "waiting_user"
+        def stage(name: str, reason: str = "") -> None:
+            nonlocal last_hint
+            self._state.login_stage = name
             self._state.waiting_reason = reason
-            if reason != last_reason:
-                last_reason = reason
+            self._state.step = "waiting_user" if reason else "logging_in"
+            if reason and reason != last_hint:
                 self._log(f"[{entry.email}] ⏸ {reason}")
+            last_hint = reason
 
+        stage("waiting_callback")
         while not callback_future.done():
-            if self._cancel_event.is_set():
-                raise asyncio.CancelledError()
-            if asyncio.get_running_loop().time() > deadline:
-                raise TimeoutError("等待 OAuth 登录回调超时（300 秒）")
-
-            try:
-                if page.is_closed():
-                    raise RuntimeError("浏览器窗口已被关闭，登录中止")
-            except Exception as exc:
-                if isinstance(exc, RuntimeError):
-                    raise
-
-            # Compliance rule: NEVER touch or automate any human verification / CAPTCHA / Turnstile.
+            self._check_cancelled()
+            if monotonic() >= self._deadline:
+                phase = self._state.waiting_reason or self._state.login_stage
+                raise TimeoutError(f"等待 OAuth 回调超时。当前阶段：{phase}")
+            if page.is_closed():
+                raise RuntimeError("浏览器窗口已被关闭，登录中止。")
+            wait_seconds = poll_interval
             if await self._has_human_verification(page):
-                set_waiting("检测到人机验证，请在弹出的 Chrome 窗口中手动完成")
-                await asyncio.sleep(poll_interval)
-                continue
-
-            if not auto_fill and not auto_confirm_consent:
-                set_waiting("已关闭自动填写与自动授权，请在弹出的 Chrome 窗口中完成登录")
-                await asyncio.sleep(poll_interval)
-                continue
-
-            try:
-                body_text = (await page.inner_text("body", timeout=1000)).lower()
-            except Exception:
-                body_text = ""
-
-            # Never paste TOTP into an email verification input.
-            if any(marker in body_text for marker in _EMAIL_OTP_MARKERS):
-                set_waiting("检测到邮箱验证码，请在浏览器中手动输入邮箱收到的验证码")
-                await asyncio.sleep(poll_interval)
-                continue
-
-            # Check standard password input first if visible
-            pwd_input = await self._first_visible(
-                page,
-                'input[type="password"], input[name="password"], input[autocomplete="current-password"]',
-            )
-            if pwd_input is not None:
-                if not auto_fill:
-                    set_waiting("已关闭自动填写，请在弹出的 Chrome 窗口中完成登录")
-                    await asyncio.sleep(poll_interval)
-                    continue
-                if not password_filled:
-                    try:
-                        cur_val = await pwd_input.input_value()
-                    except Exception:
-                        cur_val = ""
-                    if not cur_val.strip():
-                        self._state.step = "logging_in"
-                        self._state.waiting_reason = ""
-                        await pwd_input.fill(entry.password)
-                        password_filled = True
-                        if await self._click_submit(page, retry_delay=submit_retry_delay):
-                            self._log(f"[{entry.email}] 已自动填入密码并提交")
-                        else:
-                            self._log(f"[{entry.email}] 已自动填入密码，未找到可点击的提交按钮")
-                        await asyncio.sleep(post_click_delay)
-                        continue
-                else:
-                    set_waiting("已提交密码，如需进一步确认请在浏览器中手动处理")
-                    await asyncio.sleep(poll_interval)
-                    continue
-
-            # Check standard email/username input
-            email_input = await self._first_visible(
-                page,
-                'input[type="email"], input[name="email"], input[name="username"], input[autocomplete="username"]',
-            )
-            if email_input is not None:
-                if not auto_fill:
-                    set_waiting("已关闭自动填写，请在弹出的 Chrome 窗口中完成登录")
-                    await asyncio.sleep(poll_interval)
-                    continue
-                if not email_filled:
-                    try:
-                        cur_val = await email_input.input_value()
-                    except Exception:
-                        cur_val = ""
-                    if not cur_val.strip():
-                        self._state.step = "logging_in"
-                        self._state.waiting_reason = ""
-                        await email_input.fill(entry.email)
-                        email_filled = True
-                        if await self._click_submit(page, retry_delay=submit_retry_delay):
-                            self._log(f"[{entry.email}] 已自动填入邮箱并提交")
-                        else:
-                            self._log(f"[{entry.email}] 已自动填入邮箱，未找到可点击的提交按钮")
-                        await asyncio.sleep(post_click_delay)
-                        continue
-                else:
-                    set_waiting("已提交邮箱，如需手动处理请在浏览器中操作")
-                    await asyncio.sleep(poll_interval)
-                    continue
-
-            # Check Authenticator TOTP input (strictly only when page mentions 2FA/authenticator)
-            otp_input = await self._first_visible(
-                page,
-                'input[autocomplete="one-time-code"], input[name="code"], input[inputmode="numeric"]',
-            )
-            if otp_input is not None and any(m in body_text for m in _TOTP_TEXT_MARKERS):
-                if not auto_fill:
-                    set_waiting("已关闭自动填写，请在弹出的 Chrome 窗口中完成登录")
-                    await asyncio.sleep(poll_interval)
-                    continue
-                if not entry.totp_secret:
-                    set_waiting("需要 2FA 验证码，但该账号未填写 2FA 密钥，请在浏览器中手动输入")
-                    await asyncio.sleep(poll_interval)
-                    continue
-                if not totp_filled:
-                    try:
-                        cur_val = await otp_input.input_value()
-                    except Exception:
-                        cur_val = ""
-                    if not cur_val.strip():
-                        totp_info = generate_totp(entry.totp_secret)
-                        if totp_info["remaining"] <= 3:
-                            self._log(f"[{entry.email}] 当前 2FA 剩余 {totp_info['remaining']}s，等待下一周期...")
-                            await asyncio.sleep(totp_info["remaining"] + 0.5)
-                            totp_info = generate_totp(entry.totp_secret)
-                        self._state.step = "logging_in"
-                        self._state.waiting_reason = ""
-                        await otp_input.fill(totp_info["code"])
-                        totp_filled = True
-                        if await self._click_submit(page, retry_delay=submit_retry_delay):
-                            self._log(f"[{entry.email}] 已自动填入 2FA 验证码 ({totp_info['code']}) 并提交")
-                        else:
-                            self._log(f"[{entry.email}] 已自动填入 2FA 验证码 ({totp_info['code']})，未找到可点击的提交按钮")
-                        await asyncio.sleep(post_click_delay)
-                        continue
-                else:
-                    set_waiting("已填入 2FA 验证码，如未自动跳转请在浏览器中确认")
-                    await asyncio.sleep(poll_interval)
-                    continue
-
-            # Do not auto-confirm while any free-text input is visible on screen
-            other_input = await self._first_visible(
-                page,
-                'input[type="text"], input[type="tel"], input[type="number"], input[inputmode="numeric"], input:not([type]), textarea',
-            )
-            current_url = getattr(page, "url", "") or ""
-
-            # Workspace chooser or OAuth consent screen (never while any text/credential input is visible)
-            has_visible_input = any(
-                inp is not None for inp in (pwd_input, email_input, otp_input, other_input)
-            )
-            if not has_visible_input and is_workspace_or_consent_page(current_url, body_text):
-                if not auto_confirm_consent:
-                    set_waiting("请在浏览器中选择对应工作区（如 Business）并点击继续授权")
-                    await asyncio.sleep(poll_interval)
-                    continue
-
-                if any(marker in body_text for marker in _CONSENT_ERROR_MARKERS):
-                    set_waiting("工作区/授权页面出现异常提示，请在浏览器中检查并手动处理")
-                    await asyncio.sleep(poll_interval)
-                    continue
-
-                fp = _page_confirm_fingerprint(current_url, body_text)
-                now = asyncio.get_running_loop().time()
-
-                if any(_is_same_confirm_screen(prev, fp) for prev in clicked_confirm_pages):
-                    if now - last_confirm_click_at >= confirm_grace_seconds:
-                        set_waiting("已按默认工作区自动点击继续，如未自动跳转请在浏览器中手动确认")
-                    await asyncio.sleep(poll_interval)
-                    continue
-
-                if len(clicked_confirm_pages) >= _MAX_AUTO_CONFIRM_CLICKS or confirm_error_count >= _MAX_AUTO_CONFIRM_ERRORS:
-                    set_waiting("已多次尝试自动点击继续授权，请在浏览器中手动确认")
-                    await asyncio.sleep(poll_interval)
-                    continue
-
-                found = await self._find_confirm_button(page, allow_generic_submit=False)
-                if found is None:
-                    if missing_confirm_fp is not None and _is_same_confirm_screen(missing_confirm_fp, fp):
-                        missing_confirm_ticks += 1
-                    else:
-                        missing_confirm_fp = fp
-                        missing_confirm_ticks = 1
-                    if missing_confirm_ticks >= 2:
-                        set_waiting("检测到工作区/授权确认页，未找到可点击的「继续」按钮，请在浏览器中手动确认")
-                    await asyncio.sleep(poll_interval)
-                    continue
-
-                missing_confirm_fp = None
-                missing_confirm_ticks = 0
-                confirm_btn, btn_label = found
+                stage("human_verification", "请在浏览器中手动完成人机验证。")
+            elif not auto_fill and not auto_confirm_consent:
+                stage("manual_login", "已关闭自动填写与自动授权，请在浏览器中完成登录。")
+            else:
                 try:
-                    self._state.step = "logging_in"
-                    self._state.waiting_reason = ""
-                    await confirm_btn.click(timeout=5000)
-                    clicked_confirm_pages.append(fp)
-                    last_confirm_click_at = asyncio.get_running_loop().time()
-                    self._log(f"[{entry.email}] 已保留默认工作区并自动点击「{btn_label}」")
-                    if callback_future.done():
-                        break
+                    page_text = (await page.inner_text("body", timeout=1000)).lower()
                 except Exception:
-                    if callback_future.done():
-                        break
-                    confirm_error_count += 1
-                    if confirm_error_count >= _MAX_AUTO_CONFIRM_ERRORS:
-                        set_waiting("自动点击继续授权失败，请在浏览器中手动点击继续")
-                await asyncio.sleep(post_click_delay)
-                continue
-
-            await asyncio.sleep(poll_interval)
+                    page_text = ""
+                if any(marker in page_text for marker in _EMAIL_OTP_MARKERS):
+                    stage("email_otp", "请在浏览器中输入邮件验证码。")
+                else:
+                    picked = None
+                    for name, selector, label in (
+                        ("password", 'input[type="password"], input[name="password"], input[autocomplete="current-password"]', "密码"),
+                        ("email", 'input[type="email"], input[name="email"], input[name="username"], input[autocomplete="username"]', "邮箱"),
+                        ("totp", 'input[autocomplete="one-time-code"], input[name="code"], input[inputmode="numeric"]', "认证器验证码"),
+                    ):
+                        if name == "totp" and not any(marker in page_text for marker in _TOTP_TEXT_MARKERS):
+                            continue
+                        element = await self._first_visible(page, selector)
+                        if element is not None:
+                            picked = name, element, label
+                            break
+                    if picked is not None:
+                        if not auto_fill:
+                            stage("manual_login", "已关闭自动填写，请在浏览器中完成登录。")
+                        else:
+                            name, element, label = picked
+                            if name in attempted:
+                                stage(name, attempted[name])
+                            elif name == "totp" and not entry.totp_secret:
+                                stage(name, "请在浏览器中手动输入认证器验证码。")
+                            else:
+                                try:
+                                    try:
+                                        current = await element.input_value(timeout=2000)
+                                    except TypeError:
+                                        current = await element.input_value()
+                                    if current:
+                                        hint = f"浏览器中的{label}已有内容，请确认后继续。"
+                                    else:
+                                        if name == "totp":
+                                            info = generate_totp(entry.totp_secret)
+                                            if info["remaining"] <= 3:
+                                                stage(name)
+                                                await asyncio.wait({callback_future}, timeout=info["remaining"] + 0.5)
+                                                continue
+                                            value = info["code"]
+                                        else:
+                                            value = entry.password if name == "password" else entry.email
+                                        try:
+                                            await element.fill(value, timeout=5000)
+                                        except TypeError:
+                                            await element.fill(value)
+                                        if await self._click_submit(page, retry_delay=submit_retry_delay):
+                                            hint = f"已填写并提交{label}，请检查浏览器是否已继续。"
+                                            wait_seconds = post_click_delay
+                                        else:
+                                            hint = f"已填写{label}，请在浏览器中手动继续。"
+                                except Exception:
+                                    hint = f"请在浏览器中核对{label}并继续。"
+                                attempted[name] = hint
+                                stage(name, hint)
+                    else:
+                        # Do not auto-confirm while any free-text input is visible on screen
+                        other_input = await self._first_visible(
+                            page,
+                            'input[type="text"], input[type="tel"], input[type="number"], input[inputmode="numeric"], input:not([type]), textarea',
+                        )
+                        current_url = getattr(page, "url", "") or ""
+                        if other_input is None and is_workspace_or_consent_page(current_url, page_text):
+                            if not auto_confirm_consent:
+                                stage("workspace_consent", "请在浏览器中选择对应工作区（如 Business）并点击继续授权。")
+                            elif any(marker in page_text for marker in _CONSENT_ERROR_MARKERS):
+                                stage("workspace_consent", "工作区/授权页面出现异常提示，请在浏览器中检查并手动处理。")
+                            else:
+                                fp = _page_confirm_fingerprint(current_url, page_text)
+                                now = monotonic()
+                                if any(_is_same_confirm_screen(prev, fp) for prev in clicked_confirm_pages):
+                                    if now - last_confirm_click_at >= confirm_grace_seconds:
+                                        stage("workspace_consent", "已按默认工作区自动点击继续，如未自动跳转请在浏览器中手动确认。")
+                                elif len(clicked_confirm_pages) >= _MAX_AUTO_CONFIRM_CLICKS or confirm_error_count >= _MAX_AUTO_CONFIRM_ERRORS:
+                                    stage("workspace_consent", "已多次尝试自动点击继续授权，请在浏览器中手动确认。")
+                                else:
+                                    found = await self._find_confirm_button(page, allow_generic_submit=False)
+                                    if found is None:
+                                        if missing_confirm_fp is not None and _is_same_confirm_screen(missing_confirm_fp, fp):
+                                            missing_confirm_ticks += 1
+                                        else:
+                                            missing_confirm_fp = fp
+                                            missing_confirm_ticks = 1
+                                        if missing_confirm_ticks >= 2:
+                                            stage("workspace_consent", "检测到工作区/授权确认页，未找到可点击的「继续」按钮，请在浏览器中手动确认。")
+                                    else:
+                                        missing_confirm_fp = None
+                                        missing_confirm_ticks = 0
+                                        confirm_btn, btn_label = found
+                                        try:
+                                            stage("workspace_consent")
+                                            await confirm_btn.click(timeout=5000)
+                                            clicked_confirm_pages.append(fp)
+                                            last_confirm_click_at = monotonic()
+                                            self._log(f"[{entry.email}] 已保留默认工作区并自动点击「{btn_label}」")
+                                            if callback_future.done():
+                                                break
+                                        except Exception:
+                                            if callback_future.done():
+                                                break
+                                            confirm_error_count += 1
+                                            if confirm_error_count >= _MAX_AUTO_CONFIRM_ERRORS:
+                                                stage("workspace_consent", "自动点击继续授权失败，请在浏览器中手动点击继续。")
+                                        wait_seconds = post_click_delay
+                        elif not page_text:
+                            stage("waiting_callback")
+                        else:
+                            stage("unknown_page", "等待授权回调。请检查浏览器页面是否还需要操作。")
+            await asyncio.wait({callback_future}, timeout=wait_seconds)
 
         return await callback_future
