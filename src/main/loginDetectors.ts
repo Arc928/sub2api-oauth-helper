@@ -359,6 +359,18 @@ export async function detectHumanVerification(page: Page, bodyText: string): Pro
 
 const confirmLabel = /^(?:continue|continue to .+|authorize|allow|allow access|grant access|confirm|继续|繼續|继续授权|繼續授權|授权并继续|授權並繼續|继续前往.+|授权|授權|允许|允許|确认|確認)$/i;
 
+const openAIFirstPartyHost = /(?:^|\.)(?:openai\.com|chatgpt\.com)$/;
+
+export function isTrustedAutofillUrl(authUrl: string, currentUrl: string): boolean {
+  const auth = URL.parse(authUrl);
+  const current = URL.parse(currentUrl);
+  if (!auth || !current || !["http:", "https:"].includes(auth.protocol) ||
+    !["http:", "https:"].includes(current.protocol)) return false;
+  if (auth.origin === current.origin) return true;
+  return [auth, current].every((url) =>
+    url.protocol === "https:" && url.port === "" && openAIFirstPartyHost.test(url.hostname));
+}
+
 export function isConfirmButtonText(text: string): boolean {
   return confirmLabel.test(compact(text));
 }

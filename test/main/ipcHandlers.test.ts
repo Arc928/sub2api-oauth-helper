@@ -103,6 +103,19 @@ it("validates and runs account CRUD, TOTP, and bulk preview/import", async () =>
   expect(await handlers[channel.ACCOUNTS_DELETE](id)).toMatchObject(failure(404));
 });
 
+it("reports an invalid Sub2API configuration as a bad request for remote deletion", async () => {
+  const { store, handlers } = await setup();
+  await store.updateConfig({ ...config, base_url: "invalid" });
+  const entry = await store.addAccount({ email, password: "pw" });
+  await store.recordRunResult(entry.id, result({ status: "banned", stage: "login" }));
+
+  const deletion = await handlers[channel.ACCOUNTS_DELETE_BANNED]({ entry_ids: [entry.id] });
+  expect(deletion).toMatchObject({
+    ok: false, error: { status: 400, code: "VALIDATION_ERROR", message: expect.stringMatching(/地址无效/) },
+  });
+  expect(store.getAccount(entry.id)?.last_status).toBe("banned");
+});
+
 it("tests selected resources in parallel under one deadline and keeps the stored configuration", async () => {
   const listGroups = vi.fn(async () => [{ id: 1 }]);
   const listProxies = vi.fn(async () => new Promise<never>(() => {}));

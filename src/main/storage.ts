@@ -211,11 +211,8 @@ export class StateStore {
   private async ensureDir(): Promise<void> {
     const parent = dirname(this.filePath);
     await this.filesystem.mkdir(parent, { recursive: true, mode: 0o700 });
-    try {
-      await this.filesystem.chmod(parent, 0o700);
-    } catch (error) {
-      if (this.platform !== "win32") throw error;
-    }
+    // Some mounted filesystems do not support changing POSIX modes.
+    await this.filesystem.chmod(parent, 0o700).catch(() => {});
   }
 
   private async commit(state: State, backup = true): Promise<void> {
@@ -452,7 +449,8 @@ export class StateStore {
       if (updates.browser_proxy === null) updates.browser_proxy = "";
       if (updates.group_ids === null) updates.group_ids = [];
       if (updates.totp_secret !== undefined) updates.totp_secret = normalizeTotpSecret(updates.totp_secret ?? "");
-      return validate(storedAccountSchema, { ...entry, ...updates });
+      const definedUpdates = Object.fromEntries(Object.entries(updates).filter(([, value]) => value !== undefined));
+      return validate(storedAccountSchema, { ...entry, ...definedUpdates });
     });
   }
 

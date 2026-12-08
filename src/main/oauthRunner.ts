@@ -262,15 +262,24 @@ export class OAuthJobManager {
   async shutdown(timeoutMs = 10_000): Promise<void> {
     this.closing = true;
     this.cancel();
-    const timer = setTimeout(() => this.forcedShutdown.abort(
+    const forceTimer = setTimeout(() => this.forcedShutdown.abort(
       new UncertainRemoteResult("应用退出前未收到远端回执，请核对结果。"),
     ), timeoutMs);
-    try {
+    const drain = async () => {
       await this.task;
       await this.maintenance.run(() => {});
       await Promise.all(this.browserCleanups);
+    };
+    let exitTimer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<void>((resolve) => {
+      // Allow the forced cancellation to persist receipts and finish browser cleanup.
+      exitTimer = setTimeout(resolve, timeoutMs + 1500);
+    });
+    try {
+      await Promise.race([drain(), deadline]);
     } finally {
-      clearTimeout(timer);
+      clearTimeout(forceTimer);
+      clearTimeout(exitTimer);
     }
   }
 
@@ -421,8 +430,18 @@ export class OAuthJobManager {
     }
   }
 
-  private async withClient<T>(config: Sub2APIConfig, action: (client: Client) => Promise<T>): Promise<T> {
-    const client = this.clientFactory(config);
+  private async withClient<T>(
+    config: Sub2APIConfig, action: (client: Client) => Promise<T>, { invalidConfigAsValueError = false } = {},
+  ): Promise<T> {
+    let client: Client;
+    try {
+      client = this.clientFactory(config);
+    } catch (error) {
+      if (invalidConfigAsValueError && error instanceof Sub2APIError) {
+        throw new ValueError(error.message, { cause: error });
+      }
+      throw error;
+    }
     try {
       return await action(client);
     } finally {
@@ -753,7 +772,8 @@ export class OAuthJobManager {
       let storage_error = "";
       try {
         if (deleteRemote && targets.length) {
-          await this.withClient(config, (client) => this.deleteRemote(client, banned, targets, remoteDeleted, toDelete));
+          await this.withClient(config, (client) => this.deleteRemote(client, banned, targets, remoteDeleted, toDelete),
+            { invalidConfigAsValueError: true });
         } else if (!deleteRemote) {
           for (const item of targets) {
             item.remote_status = "skipped";

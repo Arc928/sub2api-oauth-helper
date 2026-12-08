@@ -5,7 +5,7 @@ import { ValueError } from "./errors";
 import {
   AccountBanned, CALLBACK_HTML, CallbackSession, DEFAULT_CALLBACK, consentErrorMarkers,
   detectBannedAccountError, detectHumanVerification, emailOtpMarkers, formatNavigationError,
-  isConfirmButtonText, isSameConfirmScreen, isWorkspaceOrConsentPage, pageConfirmFingerprint,
+  isConfirmButtonText, isSameConfirmScreen, isTrustedAutofillUrl, isWorkspaceOrConsentPage, pageConfirmFingerprint,
   parseProxySettings, totpTextMarkers, type CallbackValue, type ConfirmFingerprint,
 } from "./loginDetectors";
 import { generateTotp } from "./totpUtils";
@@ -52,8 +52,13 @@ async function firstVisible(page: Page, selector: string): Promise<Locator | nul
   return null;
 }
 
-async function confirmButton(page: Page, generic = false): Promise<Locator | null> {
-  let fallback: Locator | null = null;
+interface ConfirmButton {
+  locator: Locator;
+  label: string;
+}
+
+async function confirmButton(page: Page, generic = false): Promise<ConfirmButton | null> {
+  let fallback: ConfirmButton | null = null;
   for (const [group, selector] of [
     'button[type="submit"], input[type="submit"]', 'button, [role="button"]',
   ].entries()) {
@@ -65,10 +70,11 @@ async function confirmButton(page: Page, generic = false): Promise<Locator | nul
         if (!await button.isVisible() || !await button.isEnabled() ||
           (await button.getAttribute("aria-disabled", { timeout: 500 }))?.toLowerCase() === "true" ||
           controlRoles.has((await button.getAttribute("role", { timeout: 500 }) ?? "").trim().toLowerCase())) continue;
-        const label = await button.innerText({ timeout: 500 }).catch(() => "") ||
+        const text = (await button.innerText({ timeout: 500 }).catch(() => "")).trim() ||
           await button.getAttribute("value", { timeout: 500 }) || "";
-        if (isConfirmButtonText(label)) return button;
-        if (group === 0 && generic && !fallback) fallback = button;
+        const label = text.trim().replace(/\s+/g, " ");
+        if (isConfirmButtonText(label)) return { locator: button, label };
+        if (group === 0 && generic && !fallback) fallback = { locator: button, label };
       } catch {
         // The page can change while examining a candidate.
       }
@@ -265,7 +271,7 @@ export class BrowserLogin {
       const button = await raceWithAbort(confirmButton(page, true), this.signal);
       if (this.session.done) return false;
       if (button) {
-        await raceWithAbort(button.click({ timeout: 5000 }), this.signal);
+        await raceWithAbort(button.locator.click({ timeout: 5000 }), this.signal);
         return true;
       }
       if (attempt < 2) await this.waitForProgress(Math.min(250, this.polling));
@@ -285,6 +291,8 @@ export class BrowserLogin {
     let unknownSince: number | undefined;
     let previousHint = "";
     let currentStage = "waiting_callback";
+    const password = this.entry.password.trim().replace(/\s+/g, " ");
+    const logSecrets = new Set(password ? [password] : []);
     const postClick = Math.max(this.polling, Math.min(1200, this.polling * 1.2));
     const submitGrace = (this.options.submitGraceSeconds ?? 8) * 1000;
     const unknownGrace = (this.options.unknownGraceSeconds ?? 6) * 1000;
@@ -348,8 +356,7 @@ export class BrowserLogin {
           const { field: { name, label }, element } = picked;
           const hint = attempted.get(name);
           const submittedAt = submitted.get(name);
-          const onAuthorizationOrigin = URL.canParse(url) && new URL(url).origin === new URL(this.auth.auth_url).origin;
-          if (!this.config.auto_fill_credentials || !onAuthorizationOrigin) {
+          if (!this.config.auto_fill_credentials || !isTrustedAutofillUrl(this.auth.auth_url, url)) {
             await stage("manual_login", this.config.auto_fill_credentials ?
               "请在浏览器中核对页面地址并继续。" : "已关闭自动填写，请在浏览器中完成登录。");
           } else if (hint) {
@@ -373,6 +380,7 @@ export class BrowserLogin {
                     continue;
                   }
                   value = info.code;
+                  logSecrets.add(value);
                 } else value = this.entry[name];
                 await read(element.fill(value, { timeout: 5000 }));
                 if (this.session.done) break;
@@ -420,10 +428,12 @@ export class BrowserLogin {
                 try {
                   await stage("workspace_consent");
                   if (this.session.done) break;
-                  await read(button.click({ timeout: 5000 }));
+                  await read(button.locator.click({ timeout: 5000 }));
                   clicked.push(fingerprint);
                   lastClickAt = this.now();
-                  this.log("[" + this.entry.email + "] 已保留默认工作区并自动点击「继续」");
+                  let label = button.label;
+                  for (const secret of logSecrets) label = label.replaceAll(secret, "[redacted]");
+                  this.log("[" + this.entry.email + "] 已保留默认工作区并自动点击「" + label + "」");
                 } catch (error) {
                   if (error instanceof LoginCancelled || this.signal.aborted) throw error;
                   if (++confirmErrors >= maxConfirmErrors) {

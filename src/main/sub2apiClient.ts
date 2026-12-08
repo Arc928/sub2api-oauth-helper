@@ -340,12 +340,11 @@ export class Sub2APIClient {
     if (!isPlainObject(data) || typeof data.auth_url !== "string" || !data.auth_url || !data.session_id) {
       throw new Sub2APIError("Sub2API 返回的授权 URL 数据格式无效");
     }
-    let state = "";
-    try {
-      state = new URL(data.auth_url).searchParams.getAll("state").find(Boolean) ?? "";
-    } catch {
+    const parsed = URL.parse(data.auth_url);
+    if (!parsed || !["http:", "https:"].includes(parsed.protocol)) {
       throw new Sub2APIError("Sub2API 返回的授权 URL 数据格式无效");
     }
+    const state = parsed.searchParams.getAll("state").find(Boolean);
     if (!state) throw new Sub2APIError("Sub2API 返回的 auth_url 中缺少 state 参数");
     return { auth_url: data.auth_url, session_id: String(data.session_id), state };
   }

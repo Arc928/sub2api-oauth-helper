@@ -399,24 +399,32 @@ it("keeps a banned hidden browser hidden and closes all resources before moving 
   await expect(runner.retryBatch(false)).rejects.toThrow(/封禁/);
 });
 
-it("fills a hidden login through email, password, TOTP, and consent without logging credentials", async () => {
+it.each([false, true])("fills a hidden login and logs the matched consent label (reflected credentials: %s)", async (reflected) => {
   const now = 1_700_000_010_000;
   const { runner, browser, start, store, entry } = await fixture({}, { now: () => now, pollIntervalMs: 2 });
   const code = generateTotp(secret, now / 1000).code;
+  const label = reflected ? "Continue to " + password.trim() + " " + code : "Authorize";
+  const completeLogin = deferred<void>();
   browser.navigate({ input: 'input[type="email"]', text: "Login", button: "Continue" });
   browser.click
     .mockImplementationOnce(async () => browser.navigate({ input: 'input[type="password"]', text: "Enter your password", button: "Continue" }))
     .mockImplementationOnce(async () => browser.navigate({ input: 'input[autocomplete="one-time-code"]', text: "Use your authenticator", button: "Continue" }))
-    .mockImplementationOnce(async () => browser.navigate({ url: "https://auth.openai.com/consent", text: "Choose a workspace", button: "Authorize" }))
-    .mockImplementationOnce(async () => { await browser.callback(allowed); });
+    .mockImplementationOnce(async () => browser.navigate({ url: "https://auth.openai.com/consent", text: "Choose a workspace", button: label }))
+    .mockImplementationOnce(async () => {
+      await completeLogin.promise;
+      await browser.callback(allowed);
+    });
   await start();
+  completeLogin.resolve();
   await done(runner);
   expect(browser.fill.mock.calls.map(([value]) => value)).toEqual([email, password, code]);
   expect(browser.reveal).not.toHaveBeenCalled();
   expect(browser.click).toHaveBeenCalledTimes(4);
   expect(store.getAccount(entry.id)?.last_status).toBe("success");
-  expect(runner.getStatus().logs.join(" ")).not.toContain(password);
-  expect(runner.getStatus().logs.join(" ")).not.toContain(code);
+  const logs = runner.getStatus().logs.join(" ");
+  expect(logs).toContain("已保留默认工作区并自动点击「" + (reflected ? "Continue to [redacted] [redacted]" : label) + "」");
+  expect(logs).not.toContain(password.trim());
+  expect(logs).not.toContain(code);
 });
 
 it.each([
@@ -553,6 +561,47 @@ it("cancels a pending Chrome launch and waits for late cleanup on quit", async (
   expect(browser.newContext).not.toHaveBeenCalled();
 });
 
+it.each(["launch", "close"] as const)("bounds shutdown when a browser %s stalls", async (phase) => {
+  const { runner, browser, entry, start } = await fixture();
+  const entered = deferred<void>();
+  const release = deferred<void>();
+  if (phase === "launch") {
+    browser.launch.mockImplementationOnce(async () => {
+      entered.resolve();
+      await release.promise;
+      return { close: browser.browserClose } as unknown as Browser;
+    });
+    await runner.start([entry.id]);
+    await entered.promise;
+    runner.cancel();
+    await done(runner);
+  } else {
+    browser.browserClose.mockImplementationOnce(async () => {
+      entered.resolve();
+      await release.promise;
+    });
+    await start();
+    runner.cancel();
+    await entered.promise;
+  }
+
+  vi.useFakeTimers();
+  try {
+    let exited = false;
+    const quitting = runner.shutdown(20).then(() => { exited = true; });
+    await vi.advanceTimersByTimeAsync(1519);
+    expect(exited).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(exited).toBe(true);
+    await quitting;
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+    release.resolve();
+    await runner.shutdown();
+  }
+});
+
 it.each([
   { headless_login: false },
   { auto_fill_credentials: false },
@@ -602,9 +651,27 @@ it("refreshes a nearly expired TOTP before filling it", async () => {
   expect(runner.getStatus().logs.join(" ")).not.toContain(code);
 });
 
-it("opens a hidden OAuth session on its original origin and defers a redirected credential form to the user", async () => {
+it.each(["https://auth0.openai.com", "https://chatgpt.com"])("autofills an HTTPS redirect to %s without revealing Chrome", async (origin) => {
   const { runner, browser, start } = await fixture();
-  browser.navigate({ url: "https://different.example/log-in", input: 'input[type="password"]', text: "Enter your password", button: "Continue" });
+  browser.navigate({ url: origin + "/log-in", input: 'input[type="password"]', text: "Enter your password", button: "Continue" });
+  await start();
+  try {
+    await wait(() => browser.click.mock.calls.length === 1);
+    expect(browser.fill).toHaveBeenCalledExactlyOnceWith(password, { timeout: 5000 });
+    expect(browser.reveal).not.toHaveBeenCalled();
+    await browser.callback(allowed);
+    await done(runner);
+    expect(runner.getStatus().step).toBe("done");
+  } finally {
+    await runner.shutdown();
+  }
+});
+
+it.each([
+  "https://different.example", "http://auth0.openai.com", "https://auth0.openai.com:444", "https://openai.com.example",
+])("reveals credential forms at %s for manual login", async (origin) => {
+  const { runner, browser, start } = await fixture();
+  browser.navigate({ url: origin + "/log-in", input: 'input[type="password"]', text: "Enter your password", button: "Continue" });
   await start();
   await wait(() => runner.getStatus().login_stage === "manual_login");
   expect(browser.fill).not.toHaveBeenCalled();

@@ -56,6 +56,26 @@ it("never publishes a failed primary rename and removes the temp file", async ()
   expect((await fs.readdir(dirname(store.filePath))).sort()).toEqual(["state.json", "state.json.bak"]);
 });
 
+it("preserves stored account fields for undefined values and still applies explicit clearing", async () => {
+  const store = await state();
+  const entry = await store.addAccount({ ...request, priority: 23, mode: "reauth", group_ids: [4] });
+  const updated = await store.updateAccount(entry.id, {
+    email: "next@ex.co", password: undefined, priority: undefined, mode: undefined, group_ids: null,
+  });
+  expect(updated).toEqual({ ...entry, email: "next@ex.co", group_ids: [] });
+  const restarted = new StateStore(store.filePath);
+  await restarted.load();
+  expect(restarted.getAccount(entry.id)).toEqual(updated);
+});
+
+it.each(["EPERM", "EROFS", "ENOTSUP"])("saves on POSIX mounts that reject chmod with %s", async (code) => {
+  const chmod = vi.fn<typeof fs.chmod>().mockRejectedValue(Object.assign(new Error(), { code }));
+  const store = await state({ filesystem: { ...fs, chmod }, platform: "darwin" });
+  await expect(store.updateConfig(config)).resolves.toEqual(config);
+  expect(chmod).toHaveBeenCalledExactlyOnceWith(dirname(store.filePath), 0o700);
+  expect(await fs.readFile(store.backupPath)).toEqual(await fs.readFile(store.filePath));
+});
+
 it.each(["EPERM", "EBUSY"])("retries a transient Windows %s from rename", async (code) => {
   const rename = vi.fn(fs.rename).mockRejectedValueOnce(Object.assign(new Error(), { code }));
   const store = await state({ filesystem: { ...fs, rename }, platform: "win32" });

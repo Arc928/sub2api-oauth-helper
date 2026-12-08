@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   AccountBanned, CallbackSession, DEFAULT_CALLBACK, callbackDestination, detectBannedAccountError,
-  formatNavigationError, isConfirmButtonText, isSameConfirmScreen, isWorkspaceOrConsentPage, pageConfirmFingerprint,
+  formatNavigationError, isConfirmButtonText, isSameConfirmScreen, isTrustedAutofillUrl, isWorkspaceOrConsentPage, pageConfirmFingerprint,
   parseCallbackUrl, parseProxySettings,
 } from "../../src/main/loginDetectors";
 import { ValueError } from "../../src/main/errors";
@@ -9,6 +9,19 @@ import { ValueError } from "../../src/main/errors";
 const url = "https://auth.openai.com/error";
 const callback = DEFAULT_CALLBACK;
 const session = () => new CallbackSession("run", "entry", "state", callback);
+
+it.each([
+  ["http://localhost:8787/authorize", "http://localhost:8787/log-in", true],
+  ["https://OPENAI.COM:443/authorize", "https://accounts.chatgpt.com/log-in", true],
+  ["https://auth.openai.com:444/authorize", "https://auth0.openai.com/log-in", false],
+  ["http://auth.openai.com/authorize", "https://auth0.openai.com/log-in", false],
+  ["https://different.example/authorize", "https://auth0.openai.com/log-in", false],
+  ["https://auth.openai.com/authorize", "https://notopenai.com/log-in", false],
+  ["https://auth.openai.com/authorize", "blob:https://auth.openai.com/id", false],
+  ["https://auth.openai.com/authorize", "malformed", false],
+] as const)("checks autofill trust for %s and %s", (authUrl, currentUrl, expected) => {
+  expect(isTrustedAutofillUrl(authUrl, currentUrl)).toBe(expected);
+});
 
 describe("banned account detection", () => {
   it.each([

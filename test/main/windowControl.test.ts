@@ -163,15 +163,28 @@ it.each(["timeout", "abort"])("kills JXA on %s and waits for close", async (caus
   expect(vi.getTimerCount()).toBe(0);
 });
 
-it("collects JXA output and swallows spawn errors when the child is closed", async () => {
+it("collects JXA output on a successful close", async () => {
   const good = childProcess();
   const running = runJxa("example", { spawner: good.spawner });
   good.child.stdout.write(" 123\n");
   good.child.emit("close", 0);
   expect(await running).toBe("123");
+});
+
+it("settles a JXA spawn error without a close event and releases the timer and abort listener", async () => {
+  vi.useFakeTimers();
+  const controller = new AbortController();
   const bad = childProcess();
-  const failed = runJxa("example", { spawner: bad.spawner });
-  bad.child.emit("error", new Error("ENOENT"));
+  const failed = runJxa("example", { signal: controller.signal, spawner: bad.spawner });
+  const completed = vi.fn();
+  void failed.then(completed);
+  bad.child.emit("error", Object.assign(new Error("missing osascript"), { code: "ENOENT" }));
+  await Promise.resolve();
+  expect(completed).toHaveBeenCalledExactlyOnceWith(null);
+  expect(vi.getTimerCount()).toBe(0);
+  controller.abort();
+  expect(bad.child.kill).not.toHaveBeenCalled();
   bad.child.emit("close", -2);
   expect(await failed).toBeNull();
+  expect(completed).toHaveBeenCalledOnce();
 });

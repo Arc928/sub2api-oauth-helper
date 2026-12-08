@@ -7,8 +7,10 @@ import { OAuthJobManager } from "./oauthRunner";
 import { StateStore } from "./storage";
 
 const rendererFile = join(__dirname, "../renderer/index.html");
-const devRendererUrl = app.isPackaged ? undefined : process.env.ELECTRON_RENDERER_URL;
-const rendererOrigin = devRendererUrl ? new URL(devRendererUrl).origin : null;
+const rendererOverride = app.isPackaged ? undefined : process.env.ELECTRON_RENDERER_URL;
+const devUrl = rendererOverride && URL.canParse(rendererOverride) ? new URL(rendererOverride) : null;
+const devRendererUrl = devUrl && ["http:", "https:"].includes(devUrl.protocol) ? devUrl : null;
+const rendererOrigin = devRendererUrl?.origin;
 const rendererFileUrl = pathToFileURL(rendererFile).href;
 
 let win: BrowserWindow | null = null;
@@ -47,7 +49,7 @@ function createWindow(): void {
   window.webContents.on("will-navigate", (event, url) => { if (!isRendererUrl(url)) event.preventDefault(); });
   window.webContents.on("will-redirect", (event, url) => { if (!isRendererUrl(url)) event.preventDefault(); });
   window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
-  const load = devRendererUrl ? window.loadURL(devRendererUrl) : window.loadFile(rendererFile);
+  const load = devRendererUrl ? window.loadURL(devRendererUrl.href) : window.loadFile(rendererFile);
   void load.catch(() => {
     if (!quitting && !window.isDestroyed()) dialog.showErrorBox("无法打开应用", "无法加载应用界面。");
   });

@@ -41,11 +41,12 @@ export function runJxa(script: string, { timeoutMs = 3000, signal, spawner = spa
     }
     let output = "";
     let stopped = false;
+    let settled = false;
     child.stdout?.setEncoding("utf8").on("data", (chunk: string) => { output += chunk; });
     child.stderr?.resume();
 
     const stop = () => {
-      if (stopped) return;
+      if (stopped || settled) return;
       stopped = true;
       try {
         child.kill("SIGKILL");
@@ -54,12 +55,15 @@ export function runJxa(script: string, { timeoutMs = 3000, signal, spawner = spa
       }
     };
     const timer = setTimeout(stop, timeoutMs);
-    child.on("error", () => { stopped = true; });
-    child.once("close", (code) => {
+    const finish = (result: string | null) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
       signal?.removeEventListener("abort", stop);
-      resolve(code === 0 && !stopped ? output.trim() : null);
-    });
+      resolve(result);
+    };
+    child.on("error", () => finish(null));
+    child.once("close", (code) => finish(code === 0 && !stopped ? output.trim() : null));
     signal?.addEventListener("abort", stop, { once: true });
     if (signal?.aborted) stop();
   });

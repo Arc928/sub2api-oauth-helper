@@ -19,6 +19,14 @@ function setup(implementation: (request: HttpRequest) => HttpResponse | Promise<
   return { client, request, sleep };
 }
 
+it.each(["javascript:alert(1)?state=s", "file:///oauth?state=s", "ftp://example.com/oauth?state=s", "invalid"])
+  ("rejects invalid authorization URL %s", async (auth_url) => {
+    const { client } = setup(() => ok({ auth_url, session_id: "session" }));
+    await expect(client.generateOpenAIAuthUrl()).rejects.toMatchObject({
+      constructor: Sub2APIError, message: "Sub2API 返回的授权 URL 数据格式无效",
+    });
+  });
+
 it("calls each admin API with normalized parameters and expected authorization", async () => {
   const { client, request } = setup(({ url, method, body }) => {
     const path = url.pathname;
