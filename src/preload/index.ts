@@ -16,7 +16,10 @@ export class IpcClientError extends Error {
 
 async function invoke<T>(channel: string, ...args: unknown[]): Promise<T> {
   const res = (await ipcRenderer.invoke(channel, ...args)) as IpcResult<T>;
-  if (!res || typeof res !== "object" || typeof res.ok !== "boolean") {
+  if (!res || typeof res !== "object" || typeof res.ok !== "boolean" ||
+    (res.ok ? !Object.hasOwn(res, "data") :
+      !res.error || typeof res.error.status !== "number" ||
+      typeof res.error.code !== "string" || typeof res.error.message !== "string")) {
     throw new IpcClientError({
       status: 500,
       code: "INVALID_IPC_RESPONSE",
