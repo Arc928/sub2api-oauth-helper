@@ -17,6 +17,7 @@ const state = {
   logEvents: [],
   connectionResults: {},
   reconcileMessages: new Map(),
+  deleteBannedIds: [],
 };
 
 const $ = (id) => document.getElementById(id);
@@ -122,11 +123,19 @@ function updateStatsStrip() {
   const withTotp = state.accounts.filter((a) => a.has_totp).length;
   const okCount = state.accounts.filter((a) => accountOutcome(a).status === "success").length;
   const errCount = state.accounts.filter((a) => accountOutcome(a).status === "error").length;
+  const bannedCount = state.accounts.filter((a) => accountOutcome(a).status === "banned").length;
 
   $("stat-total").textContent = String(total);
   $("stat-totp").textContent = String(withTotp);
   $("stat-success").textContent = String(okCount);
   $("stat-failed").textContent = String(errCount);
+  $("stat-banned").textContent = String(bannedCount);
+}
+
+function bannedAccountSelection() {
+  const allBanned = state.accounts.filter((account) => accountOutcome(account).status === "banned");
+  const selectedBanned = allBanned.filter((account) => state.selectedIds.has(account.id));
+  return { allBanned, selectedBanned, targets: selectedBanned.length ? selectedBanned : allBanned };
 }
 
 function updateSelectionControls() {
@@ -137,6 +146,14 @@ function updateSelectionControls() {
   if (btn) btn.disabled = count === 0 || state.job?.running || !!state.storage?.load_error;
   if (label) label.textContent = count > 0 ? `批量登入选中 (${count})` : "批量登入选中";
   if (hint) hint.textContent = count > 0 ? `已勾选 ${count} 个账号` : "未勾选账号";
+
+  const { allBanned, selectedBanned, targets } = bannedAccountSelection();
+  const deleteBanned = $("btn-delete-banned");
+  deleteBanned.classList.toggle("hidden", allBanned.length === 0 && state.statusFilter !== "banned");
+  deleteBanned.disabled = targets.length === 0 || !!state.job?.running || !!state.storage?.load_error;
+  $("delete-banned-label").textContent = selectedBanned.length
+    ? `删除选中已封禁 (${selectedBanned.length})`
+    : `批量删除已封禁 (${allBanned.length})`;
 
   const visible = getFilteredAccounts();
   const selectAll = $("select-all");
@@ -241,6 +258,7 @@ function statusPill(status) {
   if (status === "error") {
     return '<span class="pill pill-danger">失败</span>';
   }
+  if (status === "banned") return '<span class="pill pill-banned">已封禁</span>';
   if (status === "cancelled") {
     return '<span class="pill pill-warning">已取消</span>';
   }
@@ -260,6 +278,7 @@ function getFilteredAccounts() {
     if (state.statusFilter === "idle" && status) return false;
     if (state.statusFilter === "success" && status !== "success") return false;
     if (state.statusFilter === "error" && status !== "error") return false;
+    if (state.statusFilter === "banned" && status !== "banned") return false;
     if (!q) return true;
     const hay = [
       entry.email,
@@ -498,6 +517,7 @@ function renderLogs(job, previousRun) {
     row.className = "log-line";
     if (event.message.includes("✅")) row.classList.add("ok");
     if (event.message.includes("❌")) row.classList.add("err");
+    if (event.message.includes("🚫")) row.classList.add("banned");
     if (/[⏸⏹⏭]/u.test(event.message)) row.classList.add("warn");
     const timestamp = document.createElement("span");
     timestamp.className = "log-ts";
@@ -524,7 +544,7 @@ const STAGE_LABELS = {
   launching_browser: "启动浏览器", loading_page: "加载授权页面", human_verification: "人机验证",
   email_otp: "邮箱验证码", totp: "认证器验证码", workspace_consent: "工作区授权",
   unknown_page: "等待浏览器操作", waiting_callback: "等待回调", manual_login: "手动登录",
-  email: "输入邮箱", password: "输入密码",
+  email: "输入邮箱", password: "输入密码", account_banned: "账号已封禁",
 };
 
 function renderBatchDetails(job) {
@@ -544,6 +564,7 @@ function renderBatchDetails(job) {
     job.duplicate_ids?.length ? "重复 ID 已合并 " + job.duplicate_ids.join("、") : "",
     job.blocked_ids?.length ? "待处理账号未加入队列 " + job.blocked_ids.join("、") : "",
     !job.running && job.reconcile_count ? "待核对账号可在账号列表处理。" : "",
+    !job.running && job.banned_count ? "已封禁账号重试时默认跳过。" : "",
   ];
   $("job-input-notes").textContent = notes.filter(Boolean).join(" · ");
   $("job-items").classList.toggle("hidden", !items.length);
@@ -578,6 +599,7 @@ function renderJob(job) {
     $("job-stats-text").textContent =
       `成功 ${job.completed_count} · 失败 ${job.failed_count} · 已取消 ${job.cancelled_count} · 待核对 ${job.reconcile_count}` +
       (job.skipped_count ? ` · 已跳过 ${job.skipped_count}` : "") +
+      (job.banned_count ? ` · 已封禁 ${job.banned_count}` : "") +
       (!job.running && remaining ? ` · 未开始 ${remaining}` : "");
     const doneRatio = (finished / job.total_count) * 100;
     const pct = job.running ? Math.max(doneRatio, ((job.current_index - 0.5) / job.total_count) * 100) : doneRatio;
@@ -774,7 +796,99 @@ async function copyCurrentTotp(id) {
   }
 }
 
+function renderDeleteBannedHint() {
+  $("delete-banned-hint").textContent = $("delete-banned-remote").checked
+    ? "同步删除前会核实远端邮箱。若远端匹配多个账号、无法确认身份或删除失败，将保留本地记录。"
+    : "仅清理本地记录，Sub2API 中转站的账号会保留。";
+}
+
+function openDeleteBannedDialog() {
+  const { selectedBanned, targets } = bannedAccountSelection();
+  if (!targets.length || state.job?.running || state.storage?.load_error) return;
+  state.deleteBannedIds = targets.map((account) => account.id);
+  $("delete-banned-title").textContent = `确认删除 ${targets.length} 个已封禁账号？`;
+  $("delete-banned-scope").textContent = selectedBanned.length
+    ? "本次仅处理勾选的已封禁账号。" : "本次处理本地列表中的全部已封禁账号。";
+  const targetList = $("delete-banned-targets");
+  targetList.innerHTML = targets.map((account) => {
+    const target = account.target_account_id;
+    const last = account.last_sub2api_account_id;
+    const id = target || last;
+    const hint = target && last && target !== last
+      ? `目标 ID #${target} 与上次写入 ID #${last} 冲突`
+      : id ? `Sub2API #${id}` : "按邮箱匹配 Sub2API";
+    return `<li>${escapeHtml(account.email)} <span class="muted">· ${escapeHtml(hint)}</span></li>`;
+  }).join("");
+  targetList.classList.remove("hidden");
+  $("delete-banned-remote").checked = true;
+  $("delete-banned-remote").disabled = false;
+  renderDeleteBannedHint();
+  setMsg("delete-banned-msg", "");
+  $("delete-banned-results").classList.add("hidden");
+  $("delete-banned-results").innerHTML = "";
+  $("delete-banned-confirm").classList.remove("hidden");
+  $("delete-banned-confirm").disabled = false;
+  $("delete-banned-cancel").textContent = "取消";
+  $("delete-banned-dialog").showModal();
+}
+
+async function confirmDeleteBannedAccounts() {
+  const confirm = $("delete-banned-confirm");
+  if (confirm.disabled || !state.deleteBannedIds.length) return;
+  const remote = $("delete-banned-remote");
+  const cancel = $("delete-banned-cancel");
+  confirm.disabled = remote.disabled = cancel.disabled = true;
+  setMsg("delete-banned-msg", "正在删除中，请稍候…");
+  try {
+    const res = await syncJobState("/api/accounts/banned/delete", {
+      method: "POST",
+      body: JSON.stringify({ entry_ids: state.deleteBannedIds, delete_remote: remote.checked }),
+    });
+    for (const id of res.deleted_ids) state.selectedIds.delete(id);
+    renderAccounts();
+    let summary = `已删除本地 ${res.deleted_local_count} 个，Sub2API 已删除 ${res.deleted_remote_count} 个，` +
+      `远端未找到 ${res.remote_not_found_count} 个，失败 ${res.failed_count} 个。`;
+    if (res.skipped_ids.length) summary += `另有 ${res.skipped_ids.length} 个账号已跳过。`;
+    if (res.storage_error) summary += `本地保存失败：${res.storage_error}`;
+    const success = res.ok && res.failed_count === 0;
+    setMsg("job-msg", summary, !success);
+    if (success) {
+      $("delete-banned-dialog").close();
+      showToast(summary, "ok");
+    } else {
+      const results = $("delete-banned-results");
+      results.innerHTML = res.items.filter((item) => !item.local_deleted).map((item) =>
+        `<li>${escapeHtml(item.email)}<br/><span class="muted">${escapeHtml(item.message)}</span></li>`
+      ).join("");
+      results.classList.remove("hidden");
+      $("delete-banned-title").textContent = "删除结果";
+      $("delete-banned-scope").textContent = "";
+      $("delete-banned-targets").classList.add("hidden");
+      confirm.classList.add("hidden");
+      cancel.textContent = "关闭";
+      setMsg("delete-banned-msg", summary, true);
+      showToast(summary, res.deleted_local_count || res.deleted_remote_count ? "warn" : "err");
+    }
+    state.deleteBannedIds = [];
+  } catch (err) {
+    setMsg("delete-banned-msg", err.message, true);
+  } finally {
+    confirm.disabled = !state.deleteBannedIds.length;
+    remote.disabled = !state.deleteBannedIds.length;
+    cancel.disabled = false;
+  }
+}
+
 function bindEvents() {
+  const deleteBannedDialog = $("delete-banned-dialog");
+  $("btn-delete-banned").addEventListener("click", openDeleteBannedDialog);
+  $("delete-banned-remote").addEventListener("change", renderDeleteBannedHint);
+  $("delete-banned-confirm").addEventListener("click", confirmDeleteBannedAccounts);
+  $("delete-banned-cancel").addEventListener("click", () => deleteBannedDialog.close());
+  deleteBannedDialog.addEventListener("cancel", (event) => {
+    if ($("delete-banned-cancel").disabled) event.preventDefault();
+  });
+
   $("storage-recovery").addEventListener("click", async (e) => {
     const button = e.target.closest("[data-storage-action]");
     if (!button) return;

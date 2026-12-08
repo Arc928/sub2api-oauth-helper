@@ -165,6 +165,8 @@ class Sub2APIClient:
                         resp = await client.request(
                             method, path, params=params, json=json_body
                         )
+                if method == "DELETE" and 300 <= resp.status_code < 400:
+                    raise Sub2APIError(f"Sub2API 删除请求返回了重定向（HTTP {resp.status_code}）。", resp.status_code)
                 return self._unwrap(resp)
             except Sub2APIError as exc:
                 if not retry_on_read and (exc.status_code >= 500 or exc.status_code == 408):
@@ -313,6 +315,15 @@ class Sub2APIClient:
         ):
             raise Sub2APIError(f"目标 #{account_id} 的 ID、平台或类型不符，需要 OpenAI OAuth 账号。")
         return data
+
+    async def delete_openai_account(self, account_id: int) -> bool:
+        try:
+            await self._request("DELETE", f"/api/v1/admin/accounts/{account_id}", retry_on_read=False)
+        except Sub2APIError as exc:
+            if exc.status_code == 404:
+                return False
+            raise
+        return True
 
     async def generate_openai_auth_url(
         self,

@@ -80,6 +80,200 @@ test("a completed batch shows skipped count and styles skipped and stopped logs"
   assert(node("job-logs").children.every((row) => row.classes.has("warn")));
 });
 
+test("banned accounts have a separate stat, filter, and pill and can be managed while idle", () => {
+  const html = readFileSync(new URL("../app/static/index.html", import.meta.url), "utf8");
+  assert.match(html, /id="stat-banned"/);
+  assert.match(html, /data-filter="error">失败<\/button>\s*<button[^>]*data-filter="banned">已封禁<\/button>/);
+
+  const { node, run } = loadApp();
+  run(`
+    state.accounts = [
+      { id: "blocked", email: "banned@example.com", run_result: { status: "banned" } },
+      { id: "failed", email: "failed@example.com", last_status: "error" },
+    ];
+    state.statusFilter = "banned";
+    renderAccounts();
+  `);
+  assert.equal(run('statusPill("banned")'), '<span class="pill pill-banned">已封禁</span>');
+  assert.equal(node("stat-banned").textContent, "1");
+  assert.equal(node("stat-failed").textContent, "1");
+  const rows = node("accounts-tbody");
+  assert.match(rows.innerHTML, /banned@example\.com[\s\S]*pill-banned/);
+  assert.doesNotMatch(rows.innerHTML, /failed@example\.com/);
+  for (const action of ["run-one", "edit", "del"]) {
+    const button = rows.innerHTML.match(new RegExp('<button[^>]*data-action="' + action + '"[^>]*>'))?.[0];
+    assert.match(button, /data-id="blocked"/);
+    assert.doesNotMatch(button, /disabled/);
+  }
+  run('state.statusFilter = "error"; renderAccounts();');
+  assert.match(rows.innerHTML, /failed@example\.com[\s\S]*pill-danger/);
+  assert.doesNotMatch(rows.innerHTML, /banned@example\.com/);
+});
+
+test("batch summary shows banned outcomes and only offers retry when another item qualifies", () => {
+  const { node, nodes, run } = loadApp();
+  nodes.set("job-stepper", null);
+  const { renderJob } = run("({ renderJob })");
+  const job = {
+    running: false, run_id: "banned-batch", step: "partial", total_count: 2,
+    completed_count: 1, failed_count: 0, banned_count: 1, cancelled_count: 0, reconcile_count: 0,
+    login_stage: "account_banned", log_cursor: 1,
+    items: [{ email: "banned@example.com", status: "banned" }, { email: "ok@example.com", status: "success" }],
+    events: [{ id: 1, message: "🚫 banned@example.com: OpenAI 账号已被删除或停用" }],
+  };
+  renderJob(job);
+  assert.match(node("job-stats-text").textContent, /失败 0.*已封禁 1/);
+  assert.equal(node("job-login-stage").textContent, "账号已封禁");
+  assert.match(node("job-input-notes").textContent, /已封禁账号重试时默认跳过/);
+  assert.match(node("job-items-list").innerHTML, /pill-banned/);
+  assert(node("job-logs").children[0].classes.has("banned"));
+  assert(node("btn-retry-failed").classes.has("hidden"));
+
+  const withError = {
+    ...job, total_count: 3, failed_count: 1,
+    items: [...job.items, { email: "failed@example.com", status: "error" }],
+  };
+  renderJob(withError);
+  assert(!node("btn-retry-failed").classes.has("hidden"));
+  renderJob({ ...withError, running: true });
+  assert(node("btn-retry-failed").classes.has("hidden"));
+  assert.equal(node("job-input-notes").textContent, "");
+});
+
+test("bulk deletion controls show current scope and are disabled while blocked", () => {
+  const html = readFileSync(new URL("../app/static/index.html", import.meta.url), "utf8");
+  assert.match(html, /id="btn-delete-banned"[\s\S]*id="btn-batch-run"/);
+  assert.match(html, /<dialog id="delete-banned-dialog"/);
+  assert.match(html, /type="checkbox" id="delete-banned-remote" checked/);
+
+  const { node, run } = loadApp();
+  const { state, updateSelectionControls } = run("({ state, updateSelectionControls })");
+  const button = node("btn-delete-banned");
+  updateSelectionControls();
+  assert(button.classes.has("hidden"));
+  state.statusFilter = "banned";
+  updateSelectionControls();
+  assert(!button.classes.has("hidden"));
+  assert(button.disabled);
+
+  state.accounts = [
+    { id: "a", last_status: "banned" },
+    { id: "b", run_result: { status: "banned" } },
+    { id: "error", last_status: "error" },
+  ];
+  state.selectedIds.add("error");
+  updateSelectionControls();
+  assert.equal(node("delete-banned-label").textContent, "批量删除已封禁 (2)");
+  assert(!button.disabled);
+  state.selectedIds.add("b");
+  updateSelectionControls();
+  assert.equal(node("delete-banned-label").textContent, "删除选中已封禁 (1)");
+  state.job = { running: true };
+  updateSelectionControls();
+  assert(button.disabled);
+  state.job.running = false;
+  state.storage = { load_error: "本地状态损坏" };
+  updateSelectionControls();
+  assert(button.disabled);
+});
+
+for (const partial of [false, true]) {
+  test(`bulk deletion reports ${partial ? "partial failure" : "success"} and clears only deleted selections`, async () => {
+    const first = { id: "a", email: "a@example.com", last_status: "banned", target_account_id: 17 };
+    const second = { id: "b", email: "b<script>@example.com", last_status: "banned", target_account_id: 18,
+      last_sub2api_account_id: 19 };
+    const other = { id: "c", email: "c@example.com", last_status: "success" };
+    const result = {
+      ok: !partial, deleted_ids: partial ? ["a"] : ["a", "b"], skipped_ids: [],
+      deleted_local_count: partial ? 1 : 2, deleted_remote_count: 1, remote_not_found_count: partial ? 0 : 1,
+      failed_count: partial ? 1 : 0, storage_error: partial ? "磁盘写入失败" : "", job: null,
+      accounts: partial ? [second, other] : [other],
+      items: [
+        { email: first.email, local_deleted: true },
+        { email: second.email, local_deleted: !partial, message: "<未能删除>" },
+      ],
+    };
+    const calls = [];
+    let reply;
+    const { node, run } = loadApp({
+      fetch: (url, options) => new Promise((resolve) => {
+        calls.push({ url, method: options.method, body: JSON.parse(options.body) });
+        reply = () => resolve({ ok: true, json: async () => result });
+      }),
+    });
+    const { state, openDeleteBannedDialog, confirmDeleteBannedAccounts, toasts } = run(`
+      const toasts = [];
+      showToast = (text, kind) => toasts.push({ text, kind });
+      ({ state, openDeleteBannedDialog, confirmDeleteBannedAccounts, toasts });
+    `);
+    state.accounts = [first, second, other];
+    state.selectedIds = new Set(["a", "b", "c"]);
+    const dialog = node("delete-banned-dialog");
+    dialog.showModal = () => { dialog.open = true; };
+    dialog.close = () => { dialog.open = false; };
+
+    openDeleteBannedDialog();
+    assert(dialog.open);
+    assert(node("delete-banned-remote").checked);
+    assert.match(node("delete-banned-targets").innerHTML, /Sub2API #17/);
+    assert.match(node("delete-banned-targets").innerHTML, /b&lt;script&gt;@example\.com.*#18.*#19.*冲突/);
+    const request = confirmDeleteBannedAccounts();
+    await confirmDeleteBannedAccounts();
+    for (const control of ["confirm", "cancel", "remote"]) assert(node("delete-banned-" + control).disabled);
+    assert.match(node("delete-banned-msg").textContent, /正在删除中/);
+    assert.deepEqual(calls, [{
+      url: "/api/accounts/banned/delete", method: "POST", body: { entry_ids: ["a", "b"], delete_remote: true },
+    }]);
+    reply();
+    await request;
+
+    assert.deepEqual([...state.selectedIds], partial ? ["b", "c"] : ["c"]);
+    const summary = partial
+      ? "已删除本地 1 个，Sub2API 已删除 1 个，远端未找到 0 个，失败 1 个。本地保存失败：磁盘写入失败"
+      : "已删除本地 2 个，Sub2API 已删除 1 个，远端未找到 1 个，失败 0 个。";
+    assert.equal(node("job-msg").textContent, summary);
+    assert.equal(toasts[0].text, summary);
+    assert.equal(toasts[0].kind, partial ? "warn" : "ok");
+    assert.equal(dialog.open, partial);
+    if (partial) {
+      assert.equal(node("delete-banned-msg").textContent, summary);
+      assert.match(node("delete-banned-results").innerHTML, /b&lt;script&gt;@example\.com.*&lt;未能删除&gt;/);
+      assert.doesNotMatch(node("delete-banned-results").innerHTML, /a@example\.com/);
+      assert(node("delete-banned-confirm").classes.has("hidden"));
+      assert.equal(node("delete-banned-cancel").textContent, "关闭");
+    }
+  });
+}
+
+test("bulk delete HTTP errors leave the dialog available for local-only retry", async () => {
+  const posted = [];
+  const { node, run } = loadApp({
+    fetch: async (_url, options) => {
+      posted.push(JSON.parse(options.body));
+      return { ok: false, status: 400, json: async () => ({ detail: "缺少 Sub2API 连接配置" }) };
+    },
+  });
+  const { state, openDeleteBannedDialog, confirmDeleteBannedAccounts, renderDeleteBannedHint } = run(
+    "({ state, openDeleteBannedDialog, confirmDeleteBannedAccounts, renderDeleteBannedHint })",
+  );
+  state.accounts = [{ id: "a", email: "a@example.com", last_status: "banned" }];
+  const dialog = node("delete-banned-dialog");
+  dialog.showModal = () => { dialog.open = true; };
+  openDeleteBannedDialog();
+  await confirmDeleteBannedAccounts();
+  assert(dialog.open);
+  assert.equal(node("delete-banned-msg").textContent, "缺少 Sub2API 连接配置");
+  assert(!node("delete-banned-remote").disabled);
+  node("delete-banned-remote").checked = false;
+  renderDeleteBannedHint();
+  assert.match(node("delete-banned-hint").textContent, /仅清理本地/);
+  await confirmDeleteBannedAccounts();
+  assert.deepEqual(posted, [
+    { entry_ids: ["a"], delete_remote: true },
+    { entry_ids: ["a"], delete_remote: false },
+  ]);
+});
+
 test("first poll refreshes accounts even if the job is already complete", async () => {
   const timers = [];
   const calls = [];

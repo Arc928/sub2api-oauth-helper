@@ -21,15 +21,147 @@ from app.models import (
     Sub2APIConfig,
 )
 from app.oauth_runner import (
+    AccountBanned,
     OAuthJobManager,
+    detect_banned_account_error,
     is_confirm_button_text,
     is_workspace_or_consent_page,
     parse_callback_url,
     parse_proxy_settings,
 )
-from app.storage import StateStore
-from app.sub2api_client import Sub2APIClient, Sub2APIError
+from app.storage import StateStore, StorageLoadError
+from app.sub2api_client import Sub2APIClient, Sub2APIError, UncertainRemoteResult
 from app.totp_utils import generate_totp, normalize_totp_secret, parse_batch_accounts
+
+
+BANNED_PAGE_URL = "https://auth.openai.com/mfa-challenge/6b1011a6f9348191ae4d15f2a86ec4f0"
+BANNED_REQUEST_ID = "73fc5066-fdf3-40bc-97e1-2a8abba94736"
+BANNED_PAGE_BODY = f"""身份验证错误
+
+你没有账户，因为该账户已被删除或停用。如果你认为这是错误，请通过我们的帮助中心 help.openai.com 联系我们。
+
+重试
+
+诊断信息
+Auth login details
+request_id: {BANNED_REQUEST_ID}
+error_code: account_deactivated
+复制诊断信息
+"""
+
+
+def test_detect_banned_account_from_openai_error_page() -> None:
+    info = detect_banned_account_error(BANNED_PAGE_URL, BANNED_PAGE_BODY)
+    assert info is not None
+    assert info.error_code == "account_deactivated"
+    assert info.request_id == BANNED_REQUEST_ID
+    assert info.message == f"OpenAI 账号已被删除或停用（account_deactivated，request_id: {BANNED_REQUEST_ID}）"
+
+
+@pytest.mark.parametrize("body", [
+    "You do not have an account because it has been\nDELETED or DEACTIVATED.",
+    "該帳戶已被\n刪除或停用。",
+    "你的帳戶已被封鎖。",
+    "该账户已被永久封禁。",
+])
+def test_detect_banned_account_from_localized_body(body: str) -> None:
+    info = detect_banned_account_error(BANNED_PAGE_URL, body)
+    assert info is not None
+    assert info.message == "OpenAI 账号已被删除或停用"
+
+
+@pytest.mark.parametrize("code", [
+    "user_deactivated", "account_deleted", "account_suspended",
+    "account_banned", "user_suspended", "user_banned",
+])
+def test_detect_banned_account_from_diagnostic_code(code: str) -> None:
+    info = detect_banned_account_error(BANNED_PAGE_URL, f"ERROR_CODE =\n{code.upper()} \nRequest_ID = AbC-123")
+    assert info is not None
+    assert info.error_code == code
+    assert info.request_id == "AbC-123"
+
+
+@pytest.mark.parametrize("key", ["error", "error_code", "error_description"])
+def test_detect_banned_account_from_url_query(key: str) -> None:
+    info = detect_banned_account_error(f"{BANNED_PAGE_URL}?{key}=ACCOUNT_BANNED&request_id=AbC-123", "")
+    assert info is not None
+    assert info.message == "OpenAI 账号已被删除或停用（account_banned，request_id: AbC-123）"
+
+
+@pytest.mark.parametrize("body", [
+    "还没有账户？注册", "Don't have an account? Sign up", "身份验证错误。重试",
+    "Authentication error. Something went wrong. Try again", "Access denied: policy_denied",
+    "Use your authenticator app to enter a code", "Enter your password", "Choose a workspace to continue",
+    "error_code: account_banned_example",
+])
+def test_ordinary_login_or_denial_does_not_match_banned_account(body: str) -> None:
+    url = f"{BANNED_PAGE_URL}?error=access_denied&error_description=policy_denied&error_code=account_banned_example"
+    assert detect_banned_account_error(url, body) is None
+
+
+@pytest.mark.parametrize(("reply", "expected"), [
+    (200, True),
+    (204, True),
+    (404, False),
+    (307, Sub2APIError),
+    (403, Sub2APIError),
+    (500, UncertainRemoteResult),
+    (httpx.ReadTimeout, UncertainRemoteResult),
+    (httpx.ConnectTimeout, Sub2APIError),
+])
+def test_sub2api_delete_does_not_replay(reply, expected) -> None:
+    calls = []
+
+    def remote(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, request.url.path, request.headers["x-api-key"]))
+        if isinstance(reply, int):
+            if reply == 200:
+                return httpx.Response(200, json={"code": 0, "data": None})
+            return httpx.Response(reply)
+        raise reply("failed", request=request)
+
+    async def test() -> None:
+        async with Sub2APIClient(
+            "https://sub2api.example", "api_key", "test", transport=httpx.MockTransport(remote),
+        ) as client:
+            if isinstance(expected, bool):
+                assert await client.delete_openai_account(73) is expected
+            else:
+                with pytest.raises(expected) as caught:
+                    await client.delete_openai_account(73)
+                assert type(caught.value) is expected
+
+    asyncio.run(test())
+    assert calls == [("DELETE", "/api/v1/admin/accounts/73", "test")]
+
+
+def test_delete_accounts_batch_saves_once_in_storage_order(tmp_path: Path, monkeypatch) -> None:
+    store = StateStore(tmp_path / "state.json")
+    first, keep, last = [
+        store.add_account(AccountCreateRequest(email=f"{name}@example.com", password="pw"))
+        for name in ("first", "keep", "last")
+    ]
+    save = store._save
+    calls = []
+
+    def record_save(config, accounts):
+        calls.append([entry.id for entry in accounts])
+        save(config, accounts)
+
+    monkeypatch.setattr(store, "_save", record_save)
+    assert store.delete_accounts_batch([]) == []
+    assert store.delete_accounts_batch({"missing"}) == []
+    assert calls == []
+    assert store.delete_accounts_batch([last.id, first.id, last.id]) == [first.id, last.id]
+    assert calls == [[keep.id]]
+    assert store.file_path.read_bytes() == store.backup_path.read_bytes()
+    assert [entry.id for entry in StateStore(store.file_path).list_accounts()] == [keep.id]
+
+    store.file_path.write_text("invalid state")
+    blocked = StateStore(store.file_path)
+    with pytest.raises(StorageLoadError):
+        blocked.delete_accounts_batch([])
+    assert store.file_path.read_text() == "invalid state"
 
 
 def test_totp_normalization_and_generation() -> None:
@@ -623,6 +755,52 @@ class _FakePage:
 
     def locator(self, selector: str) -> _FakeLocator:
         return _FakeLocator(self.locators.get(selector, []))
+
+
+@pytest.mark.parametrize("scenario", ["standalone", "turnstile", "inline", "manual", "unreadable_body"])
+def test_banned_account_aborts_before_login_assistance(tmp_path: Path, scenario: str) -> None:
+    class BannedPage(_FakePage):
+        body_reads = 0
+        input_lookups = 0
+
+        async def inner_text(self, selector: str, timeout: int = 1000) -> str:
+            self.body_reads += 1
+            if scenario == "unreadable_body":
+                raise TimeoutError("Body is unavailable during navigation")
+            return await super().inner_text(selector, timeout)
+
+        def locator(self, selector: str) -> _FakeLocator:
+            self.input_lookups += 1
+            return super().locator(selector)
+
+    page = BannedPage(
+        url=(f"{BANNED_PAGE_URL}?error_code=account_deactivated&request_id={BANNED_REQUEST_ID}"
+             if scenario == "unreadable_body" else BANNED_PAGE_URL),
+        body_text=BANNED_PAGE_BODY,
+        frame_urls=["https://challenges.cloudflare.com/turnstile"] if scenario == "turnstile" else None,
+        locators={
+            'input[type="email"], input[name="email"], input[name="username"], input[autocomplete="username"]': [
+                _FakeElement(),
+            ],
+        } if scenario == "inline" else None,
+    )
+    runner = OAuthJobManager(StateStore(tmp_path / "state.json"))
+    entry = AccountEntry(id="account", email="banned@example.com", password="password")
+
+    async def test() -> None:
+        future = asyncio.get_running_loop().create_future()
+        with pytest.raises(AccountBanned) as exc_info:
+            await asyncio.wait_for(runner._wait_and_assist_login(
+                page=page, entry=entry, auto_fill=scenario != "manual",
+                auto_confirm_consent=scenario != "manual", callback_future=future,
+            ), timeout=1)
+        assert exc_info.value.error_code == "account_deactivated"
+        assert exc_info.value.request_id == BANNED_REQUEST_ID
+        assert runner.get_status()["login_stage"] == "account_banned"
+        assert page.body_reads == 1
+        assert page.input_lookups == 0
+
+    asyncio.run(test())
 
 
 def test_workspace_consent_helpers() -> None:

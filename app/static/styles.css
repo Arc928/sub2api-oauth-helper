@@ -17,6 +17,8 @@
   --warning-bg: rgba(251, 191, 36, 0.14);
   --danger: #f87171;
   --danger-bg: rgba(248, 113, 113, 0.14);
+  --banned: #f9a8bc;
+  --banned-bg: rgba(249, 168, 188, 0.12);
   --radius: 12px;
   --radius-sm: 8px;
   --shadow-card: 0 10px 30px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.04);
@@ -153,7 +155,7 @@ code, pre, .mono {
 /* 顶部指标条 */
 .stats-strip {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 12px;
   margin-bottom: 16px;
 }
@@ -189,6 +191,7 @@ code, pre, .mono {
 .stat-accent { color: #f3a476; }
 .stat-success { color: var(--success); }
 .stat-danger { color: var(--danger); }
+.stat-banned { color: var(--banned); }
 
 /* 卡片容器 */
 .card {
@@ -806,6 +809,11 @@ textarea {
 .pill-success { background: var(--success-bg); color: var(--success); }
 .pill-warning { background: var(--warning-bg); color: var(--warning); }
 .pill-danger { background: var(--danger-bg); color: var(--danger); }
+.pill-banned {
+  background: var(--banned-bg);
+  color: var(--banned);
+  box-shadow: inset 0 0 0 1px rgba(249, 168, 188, 0.24);
+}
 .pill-info { background: rgba(224, 122, 71, 0.16); color: #f7b088; }
 .pill-queued { background: rgba(224, 122, 71, 0.09); color: var(--text-soft); }
 
@@ -853,6 +861,41 @@ textarea {
 
 .resolve-dialog::backdrop {
   background: rgba(0, 0, 0, 0.65);
+}
+
+#delete-banned-dialog {
+  width: min(92vw, 540px);
+  overflow: auto;
+}
+
+.delete-banned-list {
+  max-height: 12rem;
+  overflow: auto;
+  margin: 10px 0;
+  padding: 0 10px;
+  list-style: none;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-inset);
+}
+
+.delete-banned-list li {
+  padding: 6px 0;
+  overflow-wrap: anywhere;
+}
+
+.delete-banned-list li + li {
+  border-top: 1px solid var(--border);
+}
+
+.delete-banned-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.delete-banned-option input {
+  flex-shrink: 0;
 }
 
 .resource-result {
@@ -1347,6 +1390,7 @@ textarea {
 
 .log-line.ok { color: var(--success); }
 .log-line.err { color: var(--danger); }
+.log-line.banned { color: var(--banned); }
 .log-line.warn { color: var(--warning); }
 
 /* 弹窗 */

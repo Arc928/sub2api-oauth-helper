@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections import Counter
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from functools import partial
 from math import ceil
@@ -34,6 +34,85 @@ class LoginSkipped(LoginCancelled):
     """The user skipped the current account."""
 
 
+class AccountBanned(Exception):
+    """OpenAI reported that the account is unavailable."""
+
+    def __init__(self, message: str, *, error_code: str = "", request_id: str = "") -> None:
+        super().__init__(message)
+        self.error_code = error_code
+        self.request_id = request_id
+
+
+@dataclass(frozen=True)
+class BannedAccountInfo:
+    message: str
+    error_code: str = ""
+    request_id: str = ""
+
+
+_BANNED_ERROR_CODES = (
+    "account_deactivated", "user_deactivated", "account_deleted", "account_suspended",
+    "account_banned", "user_suspended", "user_banned",
+)
+_BANNED_ERROR_CODE_RE = re.compile(
+    rf"\berror_code\s*[:=]\s*({'|'.join(_BANNED_ERROR_CODES)})\b", re.IGNORECASE
+)
+_REQUEST_ID_RE = re.compile(r"\brequest_id\s*[:=]\s*([a-z0-9-]+)\b", re.IGNORECASE)
+_CJK_WORD_BREAK_RE = re.compile(r"(?<=[\u3400-\u9fff]) (?=[\u3400-\u9fff])")
+_BANNED_ACCOUNT_PHRASES = (
+    "该账户已被删除或停用", "此账户已被删除或停用", "该账号已被删除或停用", "此账号已被删除或停用",
+    "您的账户已被停用", "你的账户已被停用", "该账户已被停用", "此账户已被停用",
+    "您的账号已被停用", "你的账号已被停用", "该账号已被停用", "此账号已被停用",
+    "您的账户已被封禁", "你的账户已被封禁", "该账户已被封禁", "此账户已被封禁",
+    "您的账号已被封禁", "你的账号已被封禁", "该账号已被封禁", "此账号已被封禁",
+    "该账户已被永久封禁", "您的账户已被暂停", "你的账户已被暂停", "您的账号已被暂停", "你的账号已被暂停",
+    "該帳戶已被刪除或停用", "此帳戶已被刪除或停用", "該帳號已被刪除或停用", "此帳號已被刪除或停用",
+    "您的帳戶已被停用", "你的帳戶已被停用", "該帳戶已被停用", "此帳戶已被停用",
+    "您的帳號已被停用", "你的帳號已被停用", "您的帳戶已被封鎖", "你的帳戶已被封鎖", "該帳戶已被封鎖",
+    "您的帳戶已被暫停", "你的帳戶已被暫停",
+    "because it has been deleted or deactivated",
+    "account has been deleted or deactivated",
+    "account has been deactivated", "account is deactivated", "account was deactivated",
+    "user has been deactivated", "account has been suspended", "account is suspended",
+    "account has been disabled", "account has been terminated", "account has been banned",
+    "account is banned", "your account was deleted", "this account has been deleted",
+)
+
+
+def detect_banned_account_error(url: str, body_text: str) -> BannedAccountInfo | None:
+    """Recognize explicit account bans in login pages and OAuth errors."""
+    body = " ".join((body_text or "").split())
+    try:
+        params = parse_qs(urlparse(url).query)
+    except ValueError:
+        params = {}
+
+    code_match = _BANNED_ERROR_CODE_RE.search(body)
+    error_code = code_match.group(1).lower() if code_match else ""
+    if not error_code:
+        url_codes = (
+            value.strip().lower()
+            for key in ("error", "error_code", "error_description")
+            for value in params.get(key, ())
+        )
+        error_code = next((code for code in url_codes if code in _BANNED_ERROR_CODES), "")
+    if not error_code:
+        descriptions = [" ".join(value.split()) for value in params.get("error_description", ())]
+        texts = [_CJK_WORD_BREAK_RE.sub("", value.lower()) for value in (body, *descriptions)]
+        if not any(phrase in candidate for candidate in texts for phrase in _BANNED_ACCOUNT_PHRASES):
+            return None
+
+    request_match = _REQUEST_ID_RE.search(body)
+    request_id = request_match.group(1) if request_match else next((
+        value for value in params.get("request_id", ()) if re.fullmatch(r"[a-z0-9-]+", value, re.IGNORECASE)
+    ), "")
+    diagnostics = [error_code, f"request_id: {request_id}" if request_id else ""]
+    message = "OpenAI 账号已被删除或停用"
+    if details := "，".join(filter(None, diagnostics)):
+        message += f"（{details}）"
+    return BannedAccountInfo(message, error_code, request_id)
+
+
 def _callback_destination(url: str) -> tuple[str, str | None, int, str]:
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username is not None or parsed.fragment:
@@ -57,6 +136,12 @@ class CallbackSession:
         if params.get("state") != [self.state]:
             raise ValueError("回调 state 与当前账号的授权会话不一致，请使用当前浏览器窗口的回调。")
         if any(value.strip() for value in params.get("error", [])):
+            banned = detect_banned_account_error(url, "")
+            if banned is not None:
+                self.future.set_exception(AccountBanned(
+                    banned.message, error_code=banned.error_code, request_id=banned.request_id
+                ))
+                return False
             try:
                 parse_callback_url(url)
             except ValueError as exc:
@@ -343,6 +428,7 @@ class JobState:
     total_count: int = 0
     completed_count: int = 0
     failed_count: int = 0
+    banned_count: int = 0
     run_id: str = ""
     cancelled_count: int = 0
     skipped_count: int = 0
@@ -353,6 +439,16 @@ class JobState:
     duplicate_ids: list[str] = field(default_factory=list)
     blocked_ids: list[str] = field(default_factory=list)
     login_stage: str = ""
+
+
+@dataclass
+class BannedAccountDeletion:
+    entry_id: str
+    email: str
+    account_id: int | None
+    local_deleted: bool = False
+    remote_status: str = ""
+    message: str = ""
 
 
 class OAuthJobManager:
@@ -420,6 +516,7 @@ class OAuthJobManager:
             "total_count": self._state.total_count,
             "completed_count": self._state.completed_count,
             "failed_count": self._state.failed_count,
+            "banned_count": self._state.banned_count,
             "logs": [f"[{event['time']}] {event['message']}" for event in events],
             "events": list(events),
             "log_cursor": self._log_id,
@@ -542,6 +639,8 @@ class OAuthJobManager:
             if not ids:
                 if excluded:
                     raise RuntimeError("此批次有待核对结果，请先在账号列表中处理。")
+                if not pending_only and any(item.status == "banned" for item in self._state.items):
+                    raise ValueError("此批次没有可继续的账号（已封禁账号已默认跳过）。")
                 raise ValueError("此批次没有可继续的账号。")
             await self._start(ids, retrying=True, excluded=excluded)
 
@@ -647,6 +746,7 @@ class OAuthJobManager:
         counts = Counter(item.status for item in self._state.items)
         self._state.completed_count = counts["success"]
         self._state.failed_count = counts["error"]
+        self._state.banned_count = counts["banned"]
         self._state.cancelled_count = counts["cancelled"]
         self._state.skipped_count = counts["skipped"]
         self._state.reconcile_count = counts["reconcile_required"]
@@ -696,6 +796,8 @@ class OAuthJobManager:
 
                 try:
                     result = await self._process_single(entry, config)
+                except AccountBanned as exc:
+                    result = RunResult(status="banned", message=str(exc))
                 except LoginSkipped:
                     result = RunResult(status="skipped", message="已跳过当前账号。")
                 except LoginCancelled:
@@ -710,6 +812,9 @@ class OAuthJobManager:
                 if result.status == "success":
                     self._state.completed_count += 1
                     icon = "✅"
+                elif result.status == "banned":
+                    self._state.banned_count += 1
+                    icon = "🚫"
                 elif result.status == "cancelled":
                     self._state.cancelled_count += 1
                     icon = "⏹"
@@ -972,6 +1077,179 @@ class OAuthJobManager:
         if self._state.running:
             raise RuntimeError("请等待当前登录批次结束。")
 
+    async def delete_banned_accounts(
+        self, entry_ids: list[str] | None = None, *, delete_remote: bool = True
+    ) -> dict[str, Any]:
+        async with self._maintenance:
+            if self._closing:
+                raise RuntimeError("服务正在关闭，请重启后继续。")
+            self._require_idle()
+
+            def snapshot() -> tuple[Sub2APIConfig, list[AccountEntry]]:
+                self.store.require_writable()
+                return self.store.get_config(), self.store.list_accounts()
+
+            config, accounts = await self.store.run(snapshot)
+            banned = {
+                entry.id: entry for entry in accounts
+                if (entry.run_result.status if entry.run_result else entry.last_status) == "banned"
+            }
+            requested_ids = list(banned if entry_ids is None else dict.fromkeys(entry_ids))
+            skipped_ids = [entry_id for entry_id in requested_ids if entry_id not in banned]
+            entries = [banned[entry_id] for entry_id in requested_ids if entry_id in banned]
+            if not entries:
+                raise ValueError("没有可删除的已封禁账号。")
+
+            items: list[BannedAccountDeletion] = []
+            targets: list[tuple[AccountEntry, BannedAccountDeletion]] = []
+            for entry in entries:
+                item = BannedAccountDeletion(entry.id, entry.email, entry.target_account_id or entry.last_sub2api_account_id)
+                items.append(item)
+                if entry.id in self._pending_saves:
+                    item.remote_status = "blocked"
+                    item.message = "该账号有待补存的本地结果，请先补存后再删除。"
+                else:
+                    targets.append((entry, item))
+
+            if delete_remote and targets and (not config.base_url or not config.api_key):
+                raise ValueError(
+                    "同步删除 Sub2API 账号前，请先填写并保存 Sub2API 地址与管理员密钥 / Token，或取消勾选同步删除仅清理本地。"
+                )
+
+            to_delete_ids: list[str] = []
+            deleted_remote_emails: dict[int, str] = {}
+            deleted_ids: list[str] = []
+            storage_error = ""
+            try:
+                if delete_remote and targets:
+                    await self._delete_banned_remote_accounts(config, targets, deleted_remote_emails, to_delete_ids)
+                if not delete_remote:
+                    for _, item in targets:
+                        item.remote_status = "skipped"
+                        item.message = "已仅删除本地记录。"
+                        to_delete_ids.append(item.entry_id)
+            finally:
+                if deleted_remote_emails:
+                    self._catalog = None
+                if to_delete_ids:
+                    try:
+                        deleted_ids = await self.store.run(self.store.delete_accounts_batch, to_delete_ids)
+                    except StorageError as exc:
+                        storage_error = str(exc)
+
+            queued_ids = set(to_delete_ids)
+            removed_ids = set(deleted_ids)
+            for item in items:
+                item.local_deleted = item.entry_id in removed_ids
+                if item.entry_id in queued_ids and not item.local_deleted:
+                    if item.remote_status in ("deleted", "already_deleted"):
+                        remote_detail = f"Sub2API 账号 #{item.account_id} 已删除。"
+                    elif item.remote_status == "not_found":
+                        remote_detail = "Sub2API 对应账号已不存在。"
+                    else:
+                        remote_detail = ""
+                    item.message = remote_detail + (
+                        f"本地记录保存失败：{storage_error}" if storage_error else "未能删除本地记录。"
+                    )
+            failed_count = sum(not item.local_deleted for item in items)
+            return {
+                "ok": failed_count == 0 and not storage_error,
+                "delete_remote": delete_remote,
+                "requested_count": len(items),
+                "deleted_local_count": len(deleted_ids),
+                "deleted_remote_count": len(deleted_remote_emails),
+                "remote_not_found_count": sum(item.remote_status == "not_found" for item in items),
+                "failed_count": failed_count,
+                "skipped_ids": skipped_ids,
+                "deleted_ids": deleted_ids,
+                "deleted_remote_ids": list(deleted_remote_emails),
+                "storage_error": storage_error,
+                "items": [asdict(item) for item in items],
+            }
+
+    async def _delete_banned_remote_accounts(
+        self,
+        config: Sub2APIConfig,
+        targets: list[tuple[AccountEntry, BannedAccountDeletion]],
+        deleted_remote_emails: dict[int, str],
+        to_delete_ids: list[str],
+    ) -> None:
+        catalog: list[dict[str, Any]] | None = None
+        catalog_error: str | None = None
+        try:
+            remote = self._client(config)
+        except Sub2APIError as exc:
+            raise ValueError(exc.message) from exc
+        async with remote as client:
+            for entry, item in targets:
+                try:
+                    if item.account_id is None:
+                        if catalog is None and catalog_error is None:
+                            try:
+                                catalog = await client.list_openai_accounts(page_size=200)
+                            except Sub2APIError as exc:
+                                catalog_error = exc.message
+                        if catalog_error is not None:
+                            item.remote_status = "error"
+                            item.message = catalog_error
+                            continue
+                        assert catalog is not None
+                        found = client.match_account_email(catalog, entry.email)
+                        if found is not None:
+                            item.account_id = found["id"]
+                    if item.account_id is None:
+                        item.remote_status = "not_found"
+                        item.message = "Sub2API 未找到对应账号，已删除本地记录。"
+                    else:
+                        await self._delete_banned_remote_account(client, entry, item, deleted_remote_emails)
+                except UncertainRemoteResult as exc:
+                    item.remote_status = "error"
+                    item.message = f"Sub2API 删除回执未确认（{exc.message}），已保留本地记录，可重试以核实并清理。"
+                except Sub2APIError as exc:
+                    item.remote_status = "error"
+                    item.message = exc.message
+                else:
+                    to_delete_ids.append(item.entry_id)
+
+    async def _delete_banned_remote_account(
+        self,
+        client: Sub2APIClient,
+        entry: AccountEntry,
+        item: BannedAccountDeletion,
+        deleted_remote_emails: dict[int, str],
+    ) -> None:
+        target_id, last_id = entry.target_account_id, entry.last_sub2api_account_id
+        if target_id and last_id and target_id != last_id:
+            raise Sub2APIError(f"目标账号 ID #{target_id} 与上次写入 ID #{last_id} 不一致，请核实后再删除。", 409)
+
+        account_id = item.account_id
+        assert account_id is not None
+        email = entry.email.strip().casefold()
+        if account_id in deleted_remote_emails:
+            if deleted_remote_emails[account_id] != email:
+                raise Sub2APIError(f"目标账号 #{account_id} 的邮箱与 {entry.email} 不符，已跳过删除。", 409)
+            item.remote_status = "already_deleted"
+            item.message = f"Sub2API 账号 #{account_id} 已在本次操作中删除，已删除本地记录。"
+            return
+
+        try:
+            target = await client.get_openai_account(account_id)
+        except Sub2APIError as exc:
+            if exc.status_code != 404:
+                raise
+        else:
+            if client.account_emails(target):
+                self._verify_target_email(target, entry.email)
+            elif entry.run_result is None or not self._has_operation(target, entry.run_result.operation_id):
+                raise Sub2APIError(f"无法确认远端账号 #{account_id} 的邮箱，已跳过删除。", 409)
+            if await client.delete_openai_account(account_id):
+                deleted_remote_emails[account_id] = email
+                item.remote_status = "deleted"
+                item.message = f"已删除本地及 Sub2API 账号 #{account_id}。"
+                return
+        item.remote_status = "not_found"
+        item.message = f"Sub2API 账号 #{account_id} 已不存在，已删除本地记录。"
+
     @asynccontextmanager
     async def account_change(self, entry_id: str, *, deleting: bool = False) -> AsyncIterator[None]:
         async with self._maintenance:
@@ -1140,16 +1418,18 @@ class OAuthJobManager:
                 raise RuntimeError("无法启动浏览器，请安装 Chrome 或执行 uv run playwright install chromium。") from fallback
 
     @staticmethod
-    async def _has_human_verification(page: Page) -> bool:
+    async def _has_human_verification(page: Page, *, body_text: str | None = None) -> bool:
         for frame in page.frames:
             url = (frame.url or "").lower()
             if any(marker in url for marker in _CHALLENGE_IFRAME_MARKERS):
                 return True
-        try:
-            body_text = (await page.inner_text("body", timeout=1000)).lower()
-        except Exception:
-            return False
-        return any(marker in body_text for marker in _CHALLENGE_TEXT_MARKERS)
+        if body_text is None:
+            try:
+                body_text = await page.inner_text("body", timeout=1000)
+            except Exception:
+                return False
+        text = body_text.lower()
+        return any(marker in text for marker in _CHALLENGE_TEXT_MARKERS)
 
     @staticmethod
     async def _first_visible(page: Page, selector: str) -> Any:
@@ -1283,16 +1563,25 @@ class OAuthJobManager:
                 raise TimeoutError(f"等待 OAuth 回调超时。当前阶段：{phase}")
             if page.is_closed():
                 raise RuntimeError("浏览器窗口已被关闭，登录中止。")
+            try:
+                raw_page_text = await page.inner_text("body", timeout=1000)
+            except Exception:
+                raw_page_text = ""
+            if callback_future.done():
+                break
+            current_url = getattr(page, "url", "") or ""
+            banned = detect_banned_account_error(current_url, raw_page_text)
+            if banned is not None:
+                stage("account_banned")
+                raise AccountBanned(banned.message, error_code=banned.error_code, request_id=banned.request_id)
+
             wait_seconds = poll_interval
-            if await self._has_human_verification(page):
+            if await self._has_human_verification(page, body_text=raw_page_text):
                 stage("human_verification", "请在浏览器中手动完成人机验证。")
             elif not auto_fill and not auto_confirm_consent:
                 stage("manual_login", "已关闭自动填写与自动授权，请在浏览器中完成登录。")
             else:
-                try:
-                    page_text = (await page.inner_text("body", timeout=1000)).lower()
-                except Exception:
-                    page_text = ""
+                page_text = raw_page_text.lower()
                 if any(marker in page_text for marker in _EMAIL_OTP_MARKERS):
                     stage("email_otp", "请在浏览器中输入邮件验证码。")
                 else:
@@ -1354,7 +1643,6 @@ class OAuthJobManager:
                             page,
                             'input[type="text"], input[type="tel"], input[type="number"], input[inputmode="numeric"], input:not([type]), textarea',
                         )
-                        current_url = getattr(page, "url", "") or ""
                         if other_input is None and is_workspace_or_consent_page(current_url, page_text):
                             if not auto_confirm_consent:
                                 stage("workspace_consent", "请在浏览器中选择对应工作区（如 Business）并点击继续授权。")
@@ -1403,4 +1691,8 @@ class OAuthJobManager:
                             stage("unknown_page", "等待授权回调。请检查浏览器页面是否还需要操作。")
             await asyncio.wait({callback_future}, timeout=wait_seconds)
 
-        return await callback_future
+        try:
+            return await callback_future
+        except AccountBanned:
+            stage("account_banned")
+            raise

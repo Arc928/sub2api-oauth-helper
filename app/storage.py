@@ -343,13 +343,17 @@ class StateStore:
             return None
 
     def delete_account(self, entry_id: str) -> bool:
+        return bool(self.delete_accounts_batch({entry_id}))
+
+    def delete_accounts_batch(self, entry_ids: list[str] | set[str]) -> list[str]:
         with self._lock:
             self.require_writable()
-            candidate = [item for item in self._accounts if item.id != entry_id]
-            if len(candidate) == len(self._accounts):
-                return False
-            self._save(self._config, candidate)
-            return True
+            target_ids = set(entry_ids)
+            deleted_ids = [item.id for item in self._accounts if item.id in target_ids]
+            if deleted_ids:
+                candidate = [item for item in self._accounts if item.id not in target_ids]
+                self._save(self._config, candidate)
+            return deleted_ids
 
     def record_run_result(
         self,
