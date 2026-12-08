@@ -19,6 +19,7 @@ import type {
   Sub2APIConfig,
   Sub2APIResource,
 } from "@shared/types";
+import { parseOptionalPositiveInt } from "@renderer/lib/config";
 import { RESOURCE_LABELS } from "@renderer/lib/format";
 
 export type ConnectionResultsMap = Partial<{
@@ -29,6 +30,8 @@ export type ConnectionResultsMap = Partial<{
 
 export interface SettingsViewProps {
   draftConfig: Sub2APIConfig;
+  concurrencyRaw: string;
+  priorityRaw: string;
   groupIdsRaw: string;
   hasUnsavedChanges: boolean;
   storageBlocked: boolean;
@@ -39,6 +42,8 @@ export interface SettingsViewProps {
   testingConnection: boolean;
   configMsg: { text: string; isError: boolean } | null;
   onDraftChange: (patch: Partial<Sub2APIConfig>) => void;
+  onConcurrencyRawChange: (raw: string) => void;
+  onPriorityRawChange: (raw: string) => void;
   onGroupIdsRawChange: (raw: string) => void;
   onToggleGroupChip: (groupId: number) => void;
   onSaveConfig: () => void;
@@ -50,6 +55,8 @@ const RESOURCE_ORDER: Sub2APIResource[] = ["groups", "proxies", "openai_accounts
 
 export function SettingsView({
   draftConfig,
+  concurrencyRaw,
+  priorityRaw,
   groupIdsRaw,
   hasUnsavedChanges,
   storageBlocked,
@@ -60,6 +67,8 @@ export function SettingsView({
   testingConnection,
   configMsg,
   onDraftChange,
+  onConcurrencyRawChange,
+  onPriorityRawChange,
   onGroupIdsRawChange,
   onToggleGroupChip,
   onSaveConfig,
@@ -173,34 +182,24 @@ export function SettingsView({
               <label className="field">
                 <span className="field-label">默认并发 (新建账号)</span>
                 <input
-                  type="number"
+                  type="text"
+                  inputMode="numeric"
                   className="input mono"
-                  min={0}
-                  max={1000}
-                  value={draftConfig.default_concurrency}
-                  onChange={(e) => {
-                    const parsed = Number.parseInt(e.target.value, 10);
-                    onDraftChange({
-                      default_concurrency: Number.isFinite(parsed) ? parsed : 0,
-                    });
-                  }}
+                  placeholder="0 - 1000"
+                  value={concurrencyRaw}
+                  onChange={(e) => onConcurrencyRawChange(e.target.value)}
                 />
               </label>
 
               <label className="field">
                 <span className="field-label">默认优先级 (新建账号)</span>
                 <input
-                  type="number"
+                  type="text"
+                  inputMode="numeric"
                   className="input mono"
-                  min={0}
-                  max={10000}
-                  value={draftConfig.default_priority}
-                  onChange={(e) => {
-                    const parsed = Number.parseInt(e.target.value, 10);
-                    onDraftChange({
-                      default_priority: Number.isFinite(parsed) ? parsed : 0,
-                    });
-                  }}
+                  placeholder="0 - 10000"
+                  value={priorityRaw}
+                  onChange={(e) => onPriorityRawChange(e.target.value)}
                 />
               </label>
 
@@ -210,10 +209,9 @@ export function SettingsView({
                   className="select"
                   value={proxyValue}
                   onChange={(e) => {
-                    const raw = e.target.value;
-                    const parsed = raw ? Number.parseInt(raw, 10) : null;
+                    const parsed = parseOptionalPositiveInt(e.target.value);
                     onDraftChange({
-                      default_proxy_id: parsed && Number.isSafeInteger(parsed) ? parsed : null,
+                      default_proxy_id: parsed.ok ? parsed.value : null,
                     });
                   }}
                 >

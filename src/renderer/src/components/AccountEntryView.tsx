@@ -10,6 +10,7 @@ import type {
   RemoteProxy,
 } from "@shared/types";
 import { getErrorMessage } from "@renderer/api/client";
+import { parseOptionalPositiveInt } from "@renderer/lib/config";
 import { countNonEmptyBatchLines } from "@renderer/lib/format";
 
 export interface AccountEntryViewProps {
@@ -58,14 +59,14 @@ export function AccountEntryView({
 
   const batchSnapshotRef = useRef<string>("");
 
-  const currentBatchPayload = useMemo<BatchImportRequest>(
-    () => ({
+  const currentBatchPayload = useMemo<BatchImportRequest>(() => {
+    const parsedProxy = parseOptionalPositiveInt(batchProxyId);
+    return {
       text: batchText,
       mode: batchMode,
-      sub2api_proxy_id: batchProxyId ? Number.parseInt(batchProxyId, 10) : null,
-    }),
-    [batchText, batchMode, batchProxyId],
-  );
+      sub2api_proxy_id: parsedProxy.ok ? parsedProxy.value : null,
+    };
+  }, [batchText, batchMode, batchProxyId]);
   batchSnapshotRef.current = JSON.stringify(currentBatchPayload);
 
   const lineCount = useMemo(() => countNonEmptyBatchLines(batchText), [batchText]);
@@ -79,18 +80,22 @@ export function AccountEntryView({
     event.preventDefault();
     if (singleBusy || storageBlocked) return;
     setSingleMsg(null);
+    const parsedTarget = parseOptionalPositiveInt(targetId);
+    if (!parsedTarget.ok) {
+      setSingleMsg({ text: "目标 Sub2API 账号 ID 必须为正整数。", isError: true });
+      return;
+    }
+    const parsedProxy = parseOptionalPositiveInt(sub2apiProxyId);
     setSingleBusy(true);
     try {
-      const parsedTarget = targetId.trim() ? Number.parseInt(targetId.trim(), 10) : null;
-      const parsedProxy = sub2apiProxyId ? Number.parseInt(sub2apiProxyId, 10) : null;
       await onCreateAccount({
         email: email.trim(),
         password,
         totp_secret: totpSecret.trim(),
         mode,
-        target_account_id: parsedTarget && Number.isSafeInteger(parsedTarget) ? parsedTarget : null,
+        target_account_id: parsedTarget.value,
         display_name: displayName.trim(),
-        sub2api_proxy_id: parsedProxy && Number.isSafeInteger(parsedProxy) ? parsedProxy : null,
+        sub2api_proxy_id: parsedProxy.ok ? parsedProxy.value : null,
         browser_proxy: browserProxy.trim(),
       });
       setEmail("");
@@ -277,9 +282,9 @@ export function AccountEntryView({
                 <label className="field">
                   <span className="field-label">目标 Sub2API 账号 ID</span>
                   <input
-                    type="number"
+                    type="text"
+                    inputMode="numeric"
                     className="input mono"
-                    min={1}
                     placeholder="可选，如 73"
                     list={datalistId}
                     value={targetId}

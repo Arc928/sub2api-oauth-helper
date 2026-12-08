@@ -467,9 +467,19 @@ describe("AccountQueue & Workbench contracts", () => {
     expect(screen.queryByText("alpha@example.com")).not.toBeInTheDocument();
     expect(screen.getByText("beta@example.com")).toBeInTheDocument();
 
-    // Open EditAccountModal and save updated fields
+    // Open EditAccountModal, verify strict target_account_id validation, then save valid fields
     await user.click(screen.getByRole("button", { name: "编辑 beta@example.com" }));
     const dialog = await screen.findByRole("dialog");
+    const targetInput = within(dialog).getByLabelText("目标 Sub2API 账号 ID");
+    await user.type(targetInput, "12abc");
+    await user.click(within(dialog).getByRole("button", { name: "保存修改" }));
+    expect(within(dialog).getByRole("alert")).toHaveTextContent(
+      "目标 Sub2API 账号 ID 必须为正整数。",
+    );
+    expect(api.updateAccount).not.toHaveBeenCalled();
+
+    await user.clear(targetInput);
+    await user.type(targetInput, "91");
     const displayNameInput = within(dialog).getByLabelText("显示名称");
     await user.type(displayNameInput, "Beta Ops");
     await user.click(within(dialog).getByRole("button", { name: "保存修改" }));
@@ -479,6 +489,7 @@ describe("AccountQueue & Workbench contracts", () => {
         "a2",
         expect.objectContaining({
           email: "beta@example.com",
+          target_account_id: 91,
           display_name: "Beta Ops",
         }),
       );

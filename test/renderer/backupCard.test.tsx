@@ -456,4 +456,58 @@ describe("BackupView & storage recovery contracts", () => {
     // Connection cache preserved because connection_changed === false
     expect(screen.getByTestId("conn-status-pill")).toHaveTextContent("已连接");
   });
+
+  it("applies pure-config defaults when clicking preview before the initial async file read finishes", async () => {
+    const user = userEvent.setup();
+    const { api } = createMockApi();
+    render(<App api={api} initialView="backup" />);
+
+    const fileInput = await screen.findByLabelText("备份或配置文件");
+    const resolvers: Array<(value: string) => void> = [];
+    const slowPureConfigFile = new File(["{}"], "slow-config.json", { type: "application/json" });
+    Object.defineProperty(slowPureConfigFile, "text", {
+      value: () =>
+        new Promise<string>((resolve) => {
+          resolvers.push(resolve);
+        }),
+      configurable: true,
+    });
+
+    const purePayload = {
+      version: 1,
+      scope: "config",
+      secrets_redacted: true,
+      config: { base_url: "https://early-preview.example" },
+    };
+
+    fireEvent.change(fileInput, { target: { files: [slowPureConfigFile] } });
+    // User clicks preview immediately before initial file read completes
+    await user.click(screen.getByTestId("backup-preview-btn"));
+
+    // Resolve preview's read first, then initial read later
+    await act(async () => {
+      resolvers[1](JSON.stringify(purePayload));
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(api.importStorage).toHaveBeenCalledWith(
+        expect.objectContaining({
+          backup: purePayload,
+          restore_config: true,
+          import_accounts: false,
+          preview: true,
+        }),
+      );
+    });
+
+    // Stale initial read resolving later must not clear the preview summary message
+    await act(async () => {
+      resolvers[0](JSON.stringify(purePayload));
+      await Promise.resolve();
+    });
+
+    expect(screen.getByTestId("backup-msg")).toHaveTextContent(/预览完成/);
+    expect(screen.getByLabelText("恢复连接与默认配置")).toBeChecked();
+  });
 });

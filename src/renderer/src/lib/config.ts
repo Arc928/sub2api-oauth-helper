@@ -1,12 +1,43 @@
 import { uniquePositiveIds } from "@shared/backupInspect";
 import { DEFAULT_CONFIG, type ConfigResponse, type Sub2APIConfig } from "@shared/types";
 
+const STRICT_DIGITS_RE = /^\d+$/;
+const STRICT_POSITIVE_INT_RE = /^[1-9]\d*$/;
+
 export function parseGroupIdsRaw(raw: string): number[] {
-  const parsed = raw
-    .split(/[,\s]+/)
-    .map((segment) => Number.parseInt(segment.trim(), 10))
-    .filter((num) => Number.isSafeInteger(num) && num > 0);
+  const parsed: number[] = [];
+  for (const segment of raw.split(/[,\s]+/)) {
+    const trimmed = segment.trim();
+    if (!trimmed || !STRICT_DIGITS_RE.test(trimmed)) continue;
+    const num = Number(trimmed);
+    if (Number.isSafeInteger(num) && num > 0) {
+      parsed.push(num);
+    }
+  }
   return uniquePositiveIds(parsed);
+}
+
+export function parseOptionalPositiveInt(
+  raw: string,
+): { ok: true; value: number | null } | { ok: false } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: true, value: null };
+  if (!STRICT_POSITIVE_INT_RE.test(trimmed)) return { ok: false };
+  const num = Number(trimmed);
+  if (!Number.isSafeInteger(num) || num < 1) return { ok: false };
+  return { ok: true, value: num };
+}
+
+export function parseNonNegativeSafeInt(
+  raw: string,
+  max?: number,
+): { ok: true; value: number } | { ok: false } {
+  const trimmed = raw.trim();
+  if (!trimmed || !STRICT_DIGITS_RE.test(trimmed)) return { ok: false };
+  const num = Number(trimmed);
+  if (!Number.isSafeInteger(num) || num < 0) return { ok: false };
+  if (max !== undefined && num > max) return { ok: false };
+  return { ok: true, value: num };
 }
 
 export function normalizeSub2APIConfig(

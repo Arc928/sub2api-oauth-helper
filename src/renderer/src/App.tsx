@@ -35,6 +35,7 @@ import {
 import {
   normalizeConfigResponse,
   parseGroupIdsRaw,
+  parseNonNegativeSafeInt,
   toConfigPayload,
 } from "@renderer/lib/config";
 import { getAccountOutcome, getJobStepInfo } from "@renderer/lib/format";
@@ -87,6 +88,12 @@ function DesktopWorkbenchApp({ api, initialView }: DesktopWorkbenchAppProps): JS
   const [storage, setStorage] = useState<StorageStatus | null>(null);
   const [savedConfig, setSavedConfig] = useState<ConfigResponse | null>(null);
   const [draftConfig, setDraftConfig] = useState<Sub2APIConfig>(DEFAULT_CONFIG);
+  const draftConfigRef = useRef<Sub2APIConfig>(DEFAULT_CONFIG);
+  draftConfigRef.current = draftConfig;
+  const [concurrencyRaw, setConcurrencyRaw] = useState(
+    String(DEFAULT_CONFIG.default_concurrency),
+  );
+  const [priorityRaw, setPriorityRaw] = useState(String(DEFAULT_CONFIG.default_priority));
   const [groupIdsRaw, setGroupIdsRaw] = useState("");
   const [accounts, setAccounts] = useState<SerializedAccount[]>([]);
   const [job, setJob] = useState<JobStatus | null>(null);
@@ -104,12 +111,13 @@ function DesktopWorkbenchApp({ api, initialView }: DesktopWorkbenchAppProps): JS
   const elapsedSecondsRef = useRef(0);
   elapsedSecondsRef.current = elapsedSeconds;
 
-  // Refs for async serialization & ticker checks
+  // Refs for async serialization, monotonic snapshot epoch, & ticker checks
   const accountsRef = useRef<SerializedAccount[]>(accounts);
   accountsRef.current = accounts;
   const jobRef = useRef<JobStatus | null>(job);
   jobRef.current = job;
   const jobSyncRef = useRef<Promise<unknown>>(Promise.resolve());
+  const snapshotEpochRef = useRef(0);
   const totpRefreshingRef = useRef(false);
 
   // Sub2API connection cache
@@ -191,6 +199,9 @@ function DesktopWorkbenchApp({ api, initialView }: DesktopWorkbenchAppProps): JS
       if (payload.storage !== undefined) {
         setStorage(payload.storage);
       }
+      if (Array.isArray(payload.accounts) || payload.job !== undefined) {
+        snapshotEpochRef.current += 1;
+      }
       if (Array.isArray(payload.accounts)) {
         setAccounts(payload.accounts);
         accountsRef.current = payload.accounts;
@@ -268,7 +279,7 @@ function DesktopWorkbenchApp({ api, initialView }: DesktopWorkbenchAppProps): JS
     if (!cfg) return;
     const normalized = normalizeConfigResponse(cfg);
     setSavedConfig(normalized);
-    setDraftConfig({
+    const nextDraft: Sub2APIConfig = {
       base_url: normalized.base_url,
       auth_mode: normalized.auth_mode,
       api_key: normalized.api_key,
@@ -281,35 +292,62 @@ function DesktopWorkbenchApp({ api, initialView }: DesktopWorkbenchAppProps): JS
       auto_confirm_workspace_consent: normalized.auto_confirm_workspace_consent,
       headless_login: normalized.headless_login,
       local_browser_proxy: normalized.local_browser_proxy,
-    });
+    };
+    draftConfigRef.current = nextDraft;
+    setDraftConfig(nextDraft);
+    setConcurrencyRaw(String(normalized.default_concurrency));
+    setPriorityRaw(String(normalized.default_priority));
     setGroupIdsRaw(normalized.default_group_ids.join(","));
   }, []);
 
   const refreshState = useCallback(
     async (updateConfigDraft: boolean): Promise<void> => {
-      const data = await runSerialized(() => api.getState());
-      setMeta(data.meta ?? null);
-      applyJobAndAccounts({
-        storage: data.storage,
-        accounts: data.accounts,
-        job: data.job,
-      });
-      if (updateConfigDraft) {
-        hydrateConfig(data.config);
-        const validIds = new Set((data.accounts || []).map((item) => item.id));
-        setSelectedIds((prev) => {
-          let changed = false;
-          const next = new Set<string>();
-          for (const id of prev) {
-            if (validIds.has(id)) next.add(id);
-            else changed = true;
+      await runSerialized(async () => {
+        const epoch = snapshotEpochRef.current;
+        const data = await api.getState();
+        setMeta(data.meta ?? null);
+        const isStale = snapshotEpochRef.current !== epoch;
+        if (isStale) {
+          if (data.storage !== undefined) {
+            setStorage(data.storage);
           }
-          return changed ? next : prev;
-        });
-      }
+        } else {
+          applyJobAndAccounts({
+            storage: data.storage,
+            accounts: data.accounts,
+            job: data.job,
+          });
+        }
+        if (updateConfigDraft) {
+          hydrateConfig(data.config);
+          const sourceAccounts = isStale ? accountsRef.current : (data.accounts || []);
+          const validIds = new Set(sourceAccounts.map((item) => item.id));
+          setSelectedIds((prev) => {
+            let changed = false;
+            const next = new Set<string>();
+            for (const id of prev) {
+              if (validIds.has(id)) next.add(id);
+              else changed = true;
+            }
+            return changed ? next : prev;
+          });
+        }
+      });
     },
     [api, runSerialized, applyJobAndAccounts, hydrateConfig],
   );
+
+  const refreshRunningJobSnapshot = useCallback(async (): Promise<void> => {
+    await runSerialized(async () => {
+      const epoch = snapshotEpochRef.current;
+      const snap = await api.getJobStatus();
+      if (snapshotEpochRef.current !== epoch) return;
+      applyJobAndAccounts({
+        job: snap.job,
+        accounts: snap.accounts,
+      });
+    });
+  }, [api, runSerialized, applyJobAndAccounts]);
 
   // Initial mount fetch + IPC job snapshot subscription
   useEffect(() => {
@@ -338,7 +376,9 @@ function DesktopWorkbenchApp({ api, initialView }: DesktopWorkbenchAppProps): JS
     const timer = setInterval(() => {
       const currentAccounts = accountsRef.current;
       const currentJob = jobRef.current;
-      const hasAnyTotp = currentAccounts.some((a) => Boolean(a.totp_preview));
+      const hasAnyTotp =
+        currentAccounts.some((a) => Boolean(a.totp_preview)) ||
+        Boolean(currentJob?.helper?.totp);
       const needsTick = hasAnyTotp || Boolean(currentJob?.running);
       if (!needsTick) return;
 
@@ -346,12 +386,18 @@ function DesktopWorkbenchApp({ api, initialView }: DesktopWorkbenchAppProps): JS
       elapsedSecondsRef.current = nextElapsed;
       setElapsedSeconds(nextElapsed);
 
-      const needsRefresh = currentAccounts.some(
+      const accountsNeedRefresh = currentAccounts.some(
         (a) => a.totp_preview && a.totp_preview.remaining - nextElapsed <= 0,
       );
-      if (needsRefresh && !currentJob?.running && !totpRefreshingRef.current) {
+      const helperNeedsRefresh = Boolean(
+        currentJob?.helper?.totp && currentJob.helper.totp.remaining - nextElapsed <= 0,
+      );
+      if ((accountsNeedRefresh || helperNeedsRefresh) && !totpRefreshingRef.current) {
         totpRefreshingRef.current = true;
-        void refreshState(false)
+        const refreshPromise = currentJob?.running
+          ? refreshRunningJobSnapshot()
+          : refreshState(false);
+        void refreshPromise
           .catch(() => {})
           .finally(() => {
             totpRefreshingRef.current = false;
@@ -360,12 +406,15 @@ function DesktopWorkbenchApp({ api, initialView }: DesktopWorkbenchAppProps): JS
     }, 1000);
 
     return () => clearInterval(timer);
-  }, [refreshState]);
+  }, [refreshRunningJobSnapshot, refreshState]);
 
-  const hasUnsavedChanges = useMemo(
-    () => hasUnsavedConfigChanges(savedConfig, toConfigPayload(draftConfig)),
-    [savedConfig, draftConfig],
-  );
+  const hasUnsavedChanges = useMemo(() => {
+    if (!savedConfig) return false;
+    const parsedConc = parseNonNegativeSafeInt(concurrencyRaw, 1000);
+    const parsedPrio = parseNonNegativeSafeInt(priorityRaw, 10000);
+    if (!parsedConc.ok || !parsedPrio.ok) return true;
+    return hasUnsavedConfigChanges(savedConfig, toConfigPayload(draftConfig));
+  }, [savedConfig, draftConfig, concurrencyRaw, priorityRaw]);
 
   const storageBlocked = Boolean(storage?.load_error);
 
@@ -386,32 +435,71 @@ function DesktopWorkbenchApp({ api, initialView }: DesktopWorkbenchAppProps): JS
 
   // Config draft handlers
   const handleDraftChange = useCallback((patch: Partial<Sub2APIConfig>) => {
-    setDraftConfig((prev) => ({ ...prev, ...patch }));
+    const nextDraft = { ...draftConfigRef.current, ...patch };
+    draftConfigRef.current = nextDraft;
+    setDraftConfig(nextDraft);
+  }, []);
+
+  const handleConcurrencyRawChange = useCallback((raw: string) => {
+    setConcurrencyRaw(raw);
+    const parsed = parseNonNegativeSafeInt(raw, 1000);
+    if (parsed.ok) {
+      const nextDraft = { ...draftConfigRef.current, default_concurrency: parsed.value };
+      draftConfigRef.current = nextDraft;
+      setDraftConfig(nextDraft);
+    }
+  }, []);
+
+  const handlePriorityRawChange = useCallback((raw: string) => {
+    setPriorityRaw(raw);
+    const parsed = parseNonNegativeSafeInt(raw, 10000);
+    if (parsed.ok) {
+      const nextDraft = { ...draftConfigRef.current, default_priority: parsed.value };
+      draftConfigRef.current = nextDraft;
+      setDraftConfig(nextDraft);
+    }
   }, []);
 
   const handleGroupIdsRawChange = useCallback((raw: string) => {
     setGroupIdsRaw(raw);
     const parsed = parseGroupIdsRaw(raw);
-    setDraftConfig((prev) => ({ ...prev, default_group_ids: parsed }));
+    const nextDraft = { ...draftConfigRef.current, default_group_ids: parsed };
+    draftConfigRef.current = nextDraft;
+    setDraftConfig(nextDraft);
   }, []);
 
   const handleToggleGroupChip = useCallback((groupId: number) => {
-    setDraftConfig((prev) => {
-      const exists = prev.default_group_ids.includes(groupId);
-      const nextIds = exists
-        ? prev.default_group_ids.filter((id) => id !== groupId)
-        : uniquePositiveIds([...prev.default_group_ids, groupId]);
-      setGroupIdsRaw(nextIds.join(","));
-      return { ...prev, default_group_ids: nextIds };
-    });
+    const currentIds = draftConfigRef.current.default_group_ids;
+    const exists = currentIds.includes(groupId);
+    const nextIds = exists
+      ? currentIds.filter((id) => id !== groupId)
+      : uniquePositiveIds([...currentIds, groupId]);
+    const nextDraft = { ...draftConfigRef.current, default_group_ids: nextIds };
+    draftConfigRef.current = nextDraft;
+    setDraftConfig(nextDraft);
+    setGroupIdsRaw(nextIds.join(","));
   }, []);
 
   const handleSaveConfig = useCallback(async () => {
     if (savingConfig || storageBlocked) return;
     setConfigMsg(null);
+    const parsedConc = parseNonNegativeSafeInt(concurrencyRaw, 1000);
+    if (!parsedConc.ok) {
+      setConfigMsg({ text: "默认并发必须为 0 到 1000 之间的整数。", isError: true });
+      return;
+    }
+    const parsedPrio = parseNonNegativeSafeInt(priorityRaw, 10000);
+    if (!parsedPrio.ok) {
+      setConfigMsg({ text: "默认优先级必须为 0 到 10000 之间的整数。", isError: true });
+      return;
+    }
     setSavingConfig(true);
     try {
-      const payload = toConfigPayload(draftConfig);
+      const payload = toConfigPayload({
+        ...draftConfig,
+        default_concurrency: parsedConc.value,
+        default_priority: parsedPrio.value,
+      });
       const res = await api.updateConfig(payload);
       hydrateConfig(res.config);
       setConfigMsg({ text: "配置已保存", isError: false });
@@ -423,7 +511,16 @@ function DesktopWorkbenchApp({ api, initialView }: DesktopWorkbenchAppProps): JS
     } finally {
       setSavingConfig(false);
     }
-  }, [api, draftConfig, hydrateConfig, savingConfig, showToast, storageBlocked]);
+  }, [
+    api,
+    concurrencyRaw,
+    draftConfig,
+    hydrateConfig,
+    priorityRaw,
+    savingConfig,
+    showToast,
+    storageBlocked,
+  ]);
 
   const resetConnectionCache = useCallback(() => {
     connectionResultsRef.current = {};
@@ -470,10 +567,14 @@ function DesktopWorkbenchApp({ api, initialView }: DesktopWorkbenchAppProps): JS
         connectionResultsRef.current = merged;
         setConnectionResults(merged);
 
-        if (res.resources.groups?.ok && res.groups) setGroups(res.groups);
-        if (res.resources.proxies?.ok && res.proxies) setProxies(res.proxies);
-        if (res.resources.openai_accounts?.ok && res.openai_accounts) {
-          setSub2apiAccounts(res.openai_accounts);
+        if (res.resources.groups?.ok) {
+          setGroups(res.groups ?? res.resources.groups.items);
+        }
+        if (res.resources.proxies?.ok) {
+          setProxies(res.proxies ?? res.resources.proxies.items);
+        }
+        if (res.resources.openai_accounts?.ok) {
+          setSub2apiAccounts(res.openai_accounts ?? res.resources.openai_accounts.items);
         }
 
         const results = Object.values(merged).filter((item) => item !== undefined);
@@ -870,10 +971,18 @@ function DesktopWorkbenchApp({ api, initialView }: DesktopWorkbenchAppProps): JS
     setActiveView("backup");
   }, []);
 
+  const latestResolvingAccount = useMemo(
+    () =>
+      resolvingAccount
+        ? (accounts.find((item) => item.id === resolvingAccount.id) ?? resolvingAccount)
+        : null,
+    [resolvingAccount, accounts],
+  );
+
   const resolvingResult = useMemo(() => {
-    if (!resolvingAccount) return null;
-    return getAccountOutcome(resolvingAccount, job).result;
-  }, [resolvingAccount, job]);
+    if (!latestResolvingAccount) return null;
+    return getAccountOutcome(latestResolvingAccount, job).result;
+  }, [latestResolvingAccount, job]);
 
   return (
     <div className="app-shell">
@@ -959,6 +1068,8 @@ function DesktopWorkbenchApp({ api, initialView }: DesktopWorkbenchAppProps): JS
           {activeView === "settings" && (
             <SettingsView
               draftConfig={draftConfig}
+              concurrencyRaw={concurrencyRaw}
+              priorityRaw={priorityRaw}
               groupIdsRaw={groupIdsRaw}
               hasUnsavedChanges={hasUnsavedChanges}
               storageBlocked={storageBlocked}
@@ -969,6 +1080,8 @@ function DesktopWorkbenchApp({ api, initialView }: DesktopWorkbenchAppProps): JS
               testingConnection={testingConnection}
               configMsg={configMsg}
               onDraftChange={handleDraftChange}
+              onConcurrencyRawChange={handleConcurrencyRawChange}
+              onPriorityRawChange={handlePriorityRawChange}
               onGroupIdsRawChange={handleGroupIdsRawChange}
               onToggleGroupChip={handleToggleGroupChip}
               onSaveConfig={() => void handleSaveConfig()}
@@ -1024,10 +1137,10 @@ function DesktopWorkbenchApp({ api, initialView }: DesktopWorkbenchAppProps): JS
       />
 
       <ResolveResultDialog
-        account={resolvingAccount}
+        account={latestResolvingAccount}
         result={resolvingResult}
         initialMessage={
-          resolvingAccount ? reconcileMessages.get(resolvingAccount.id) ?? "" : ""
+          latestResolvingAccount ? reconcileMessages.get(latestResolvingAccount.id) ?? "" : ""
         }
         onClose={() => setResolvingAccount(null)}
         onResolve={handleResolveResult}

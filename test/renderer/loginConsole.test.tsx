@@ -1,11 +1,14 @@
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "@renderer/App";
-import type { JobControlResponse } from "@shared/types";
-import { createMockApi, makeAccount, makeJob } from "./helpers/mockApi";
+import type { AppStateResponse, JobControlResponse, JobSnapshot } from "@shared/types";
+import { createMockApi, makeAccount, makeConfig, makeJob, makeState } from "./helpers/mockApi";
 
 describe("LoginConsole & desktop shell contracts", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
   it("displays skipped/banned counts, classifies log lines, and hides retry button when only banned accounts remain", async () => {
     const { api, emitJobSnapshot } = createMockApi();
     render(<App api={api} />);
@@ -369,5 +372,184 @@ describe("LoginConsole & desktop shell contracts", () => {
 
     await user.click(screen.getByRole("button", { name: "续跑未执行项" }));
     expect(api.controlJob).toHaveBeenCalledWith("resume");
+  });
+
+  it("refreshes helper.totp on 30s rollover via getJobStatus while a job is running and guards re-entrancy", async () => {
+    vi.useFakeTimers();
+    const initialRunning = makeJob({
+      running: true,
+      run_id: "run-totp",
+      step: "waiting_user",
+      current_entry_id: "e1",
+      current_email: "waiting@example.com",
+      current_index: 1,
+      total_count: 1,
+      waiting_reason: "请输入动态验证码",
+      browser_visible: true,
+      helper: {
+        entry_id: "e1",
+        email: "waiting@example.com",
+        password: "Secret",
+        has_totp: true,
+        totp: { code: "111222", remaining: 2, period: 30 },
+        mode: "smart",
+        target_account_id: null,
+      },
+    });
+
+    const { api } = createMockApi({ accounts: [], job: initialRunning });
+    let resolveStatus!: (snap: JobSnapshot) => void;
+    api.getJobStatus.mockImplementationOnce(
+      () =>
+        new Promise<JobSnapshot>((resolve) => {
+          resolveStatus = resolve;
+        }),
+    );
+
+    render(<App api={api} />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const spotlight = screen.getByTestId("helper-totp-spotlight");
+    expect(spotlight).toHaveTextContent("111 222");
+    expect(spotlight).toHaveTextContent("2s");
+
+    // Advance 2 seconds -> triggers getJobStatus()
+    await act(async () => {
+      vi.advanceTimersByTime(2000);
+      await Promise.resolve();
+    });
+    expect(api.getJobStatus).toHaveBeenCalledTimes(1);
+
+    // Another tick while still in-flight does not trigger duplicate getJobStatus()
+    await act(async () => {
+      vi.advanceTimersByTime(1000);
+      await Promise.resolve();
+    });
+    expect(api.getJobStatus).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveStatus({
+        job: {
+          ...initialRunning,
+          helper: {
+            ...initialRunning.helper!,
+            totp: { code: "333444", remaining: 30, period: 30 },
+          },
+        },
+        accounts: [],
+      });
+      await Promise.resolve();
+    });
+
+    expect(spotlight).toHaveTextContent("333 444");
+    expect(spotlight).toHaveTextContent("30s");
+  });
+
+  it("prevents stale getState() and getJobStatus() responses from clobbering newer onJobSnapshot pushes", async () => {
+    vi.useFakeTimers();
+    const { api, emitJobSnapshot } = createMockApi();
+
+    // Case 1: initial getState() resolves AFTER a live onJobSnapshot push
+    let resolveInitialState!: (state: AppStateResponse) => void;
+    api.getState.mockImplementationOnce(
+      () =>
+        new Promise<AppStateResponse>((resolve) => {
+          resolveInitialState = resolve;
+        }),
+    );
+
+    render(<App api={api} />);
+
+    // Let runSerialized start the in-flight getState() IPC request
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(api.getState).toHaveBeenCalledTimes(1);
+
+    const pushedAcct = makeAccount({
+      id: "live-1",
+      email: "live@example.com",
+      has_totp: true,
+      totp_preview: { code: "555666", remaining: 1, period: 30 },
+    });
+    const pushedRunningJob = makeJob({
+      running: true,
+      run_id: "live-run",
+      step: "logging_in",
+      current_entry_id: "live-1",
+      current_email: "live@example.com",
+      current_index: 1,
+      total_count: 1,
+      login_stage: "email",
+      browser_visible: false,
+    });
+
+    act(() => {
+      emitJobSnapshot({ job: pushedRunningJob, accounts: [pushedAcct] });
+    });
+
+    expect(screen.getByTestId("job-step-pill")).toHaveTextContent("浏览器登录");
+    expect(screen.getByText("live@example.com")).toBeInTheDocument();
+
+    // Now stale getState() resolves with idle job & empty accounts, but valid meta/config
+    await act(async () => {
+      resolveInitialState(
+        makeState({
+          config: makeConfig({ base_url: "https://hydrated.example.com" }),
+          accounts: [],
+          job: makeJob({ running: false, step: "idle" }),
+          meta: {
+            service: "sub2api-oauth-helper",
+            version: "0.2.0",
+            platform: "darwin",
+            data_path: "/tmp/hydrated/state.json",
+          },
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    // Live job & pushed account are preserved, while meta still applied
+    expect(screen.getByTestId("job-step-pill")).toHaveTextContent("浏览器登录");
+    expect(screen.getByText("live@example.com")).toBeInTheDocument();
+    expect(screen.getByText("v0.2.0")).toBeInTheDocument();
+
+    // Case 2: rollover getJobStatus() resolves AFTER a newer onJobSnapshot push
+    let resolveStaleStatus!: (snap: JobSnapshot) => void;
+    api.getJobStatus.mockImplementationOnce(
+      () =>
+        new Promise<JobSnapshot>((resolve) => {
+          resolveStaleStatus = resolve;
+        }),
+    );
+
+    await act(async () => {
+      vi.advanceTimersByTime(1000);
+      await Promise.resolve();
+    });
+    expect(api.getJobStatus).toHaveBeenCalledTimes(1);
+
+    // Newer push transitions job to exchanging
+    act(() => {
+      emitJobSnapshot({
+        job: { ...pushedRunningJob, step: "exchanging", login_stage: "waiting_callback" },
+        accounts: [makeAccount({ ...pushedAcct, totp_preview: { code: "777888", remaining: 29, period: 30 } })],
+      });
+    });
+    expect(screen.getByTestId("job-step-pill")).toHaveTextContent("回写中转");
+
+    // Stale getJobStatus() resolves with older step -> must be ignored
+    await act(async () => {
+      resolveStaleStatus({
+        job: { ...pushedRunningJob, step: "waiting_user", waiting_reason: "stale" },
+        accounts: [pushedAcct],
+      });
+      await Promise.resolve();
+    });
+
+    expect(screen.getByTestId("job-step-pill")).toHaveTextContent("回写中转");
+    expect(screen.getByTestId("totp-btn-live-1")).toHaveTextContent("777 888");
   });
 });

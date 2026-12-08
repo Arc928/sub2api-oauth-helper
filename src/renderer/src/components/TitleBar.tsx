@@ -42,7 +42,9 @@ export function TitleBar({
   onToggleTheme,
   onRevealDataDir,
 }: TitleBarProps): JSX.Element {
-  const isDarwin = meta?.platform === "darwin";
+  const isDarwin = meta
+    ? meta.platform === "darwin"
+    : typeof navigator !== "undefined" && /Mac/i.test(navigator.userAgent);
   const conn = CONN_LABELS[connectionState];
   const showJobJump = Boolean(job?.running && activeView !== "workbench");
 

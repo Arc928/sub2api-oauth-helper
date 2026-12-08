@@ -119,4 +119,27 @@ describe("AccountEntryView (Single & Batch Entry) contracts", () => {
     expect(screen.queryByTestId("batch-preview")).not.toBeInTheDocument();
     expect(screen.getByTestId("batch-msg")).toHaveTextContent("已导入 2 个账号");
   });
+
+  it("rejects non-positive-integer target_account_id values with an inline Chinese error", async () => {
+    const user = userEvent.setup();
+    const { api } = createMockApi();
+
+    render(<App api={api} initialView="entry" />);
+
+    const emailInput = await screen.findByLabelText(/OpenAI 邮箱/);
+    const pwdInput = screen.getByLabelText(/登录密码/);
+    const targetInput = screen.getByLabelText("目标 Sub2API 账号 ID");
+
+    await user.type(emailInput, "bob@example.com");
+    await user.type(pwdInput, "SecretPwd123");
+
+    for (const badTarget of ["1.5", "12abc", "0", "-3"]) {
+      await user.clear(targetInput);
+      await user.type(targetInput, badTarget);
+      await user.click(screen.getByRole("button", { name: /添加到本地队列/ }));
+
+      expect(screen.getByRole("status")).toHaveTextContent("目标 Sub2API 账号 ID 必须为正整数。");
+      expect(api.createAccount).not.toHaveBeenCalled();
+    }
+  });
 });

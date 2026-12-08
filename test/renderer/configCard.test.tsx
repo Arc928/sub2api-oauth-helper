@@ -4,6 +4,7 @@ import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
 import { App } from "@renderer/App";
+import { parseGroupIdsRaw } from "@renderer/lib/config";
 import { createMockApi, makeConfig } from "./helpers/mockApi";
 
 describe("SettingsView (Connection & Policy) contracts", () => {
@@ -127,5 +128,66 @@ describe("SettingsView (Connection & Policy) contracts", () => {
 
     await user.click(await screen.findByRole("button", { name: /导入 \/ 导出配置/ }));
     expect(await screen.findByLabelText("导出范围")).toHaveValue("config");
+  });
+
+  it("strictly parses group IDs, allows clearing numeric inputs cleanly, validates on save, and falls back to resources.<key>.items", async () => {
+    expect(parseGroupIdsRaw("2, 1, 2, 1.5, 1abc, 0, -4, 7")).toEqual([2, 1, 7]);
+    expect(parseGroupIdsRaw("1.5 1abc foo")).toEqual([]);
+
+    const user = userEvent.setup();
+    const { api } = createMockApi();
+    // Omit top-level groups/proxies/openai_accounts to verify resources.<key>.items fallback
+    api.testSub2APIConnection.mockResolvedValueOnce({
+      ok: true,
+      resources: {
+        groups: {
+          ok: true,
+          items: [{ id: 12, name: "FallbackGroup", platform: "openai" }],
+          count: 1,
+          complete: true,
+        },
+        proxies: {
+          ok: true,
+          items: [{ id: 5, name: "FallbackProxy" }],
+          count: 1,
+          complete: true,
+        },
+        openai_accounts: {
+          ok: true,
+          items: [{ id: 44, name: "Acct44", email: "a44@example.com" }],
+          count: 1,
+          complete: true,
+        },
+      },
+    });
+
+    render(<App api={api} initialView="settings" />);
+
+    const concInput = await screen.findByLabelText("默认并发 (新建账号)");
+    expect(concInput).toHaveValue("3");
+
+    // Clearing the field stays "" without snapping to "0" and marks unsaved
+    await user.clear(concInput);
+    expect(concInput).toHaveValue("");
+    expect(screen.getByTestId("nav-settings-unsaved-dot")).toBeInTheDocument();
+
+    // Attempting to save empty concurrency shows Chinese validation error
+    await user.click(screen.getByRole("button", { name: "保存配置" }));
+    expect(screen.getByTestId("cfg-msg")).toHaveTextContent("默认并发必须为 0 到 1000 之间的整数。");
+    expect(api.updateConfig).not.toHaveBeenCalled();
+
+    // Entering valid integer saves cleanly
+    await user.type(concInput, "8");
+    await user.click(screen.getByRole("button", { name: "保存配置" }));
+    await waitFor(() => {
+      expect(api.updateConfig).toHaveBeenCalledWith(
+        expect.objectContaining({ default_concurrency: 8 }),
+      );
+    });
+
+    // Connection test populates groups & proxies from resources.<key>.items fallback
+    await user.click(screen.getByRole("button", { name: /测试连接并加载分组/ }));
+    expect(await screen.findByText(/#12 FallbackGroup/)).toBeInTheDocument();
+    expect(screen.getByRole("option", { name: /#5 FallbackProxy/ })).toBeInTheDocument();
   });
 });

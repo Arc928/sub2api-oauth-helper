@@ -7,6 +7,7 @@ import type {
   SerializedAccount,
 } from "@shared/types";
 import { getErrorMessage } from "@renderer/api/client";
+import { parseOptionalPositiveInt } from "@renderer/lib/config";
 
 export interface EditAccountModalProps {
   account: SerializedAccount | null;
@@ -71,19 +72,23 @@ export function EditAccountModal({
     event.preventDefault();
     if (submitting) return;
     setErrorMsg("");
+    const parsedTarget = parseOptionalPositiveInt(targetId);
+    if (!parsedTarget.ok) {
+      setErrorMsg("目标 Sub2API 账号 ID 必须为正整数。");
+      return;
+    }
+    const parsedProxy = parseOptionalPositiveInt(sub2apiProxyId);
     setSubmitting(true);
     try {
-      const parsedTarget = targetId.trim() ? Number.parseInt(targetId.trim(), 10) : null;
-      const parsedProxy = sub2apiProxyId ? Number.parseInt(sub2apiProxyId, 10) : null;
       await onSave(account.id, {
         email: email.trim(),
         password,
         totp_secret: totpSecret.trim(),
         mode,
-        target_account_id: parsedTarget && Number.isSafeInteger(parsedTarget) ? parsedTarget : null,
+        target_account_id: parsedTarget.value,
         display_name: displayName.trim(),
         browser_proxy: browserProxy.trim(),
-        sub2api_proxy_id: parsedProxy && Number.isSafeInteger(parsedProxy) ? parsedProxy : null,
+        sub2api_proxy_id: parsedProxy.ok ? parsedProxy.value : null,
       });
       onClose();
     } catch (err) {
@@ -187,9 +192,9 @@ export function EditAccountModal({
               <label className="field">
                 <span className="field-label">目标 Sub2API 账号 ID</span>
                 <input
-                  type="number"
+                  type="text"
+                  inputMode="numeric"
                   className="input mono"
-                  min={1}
                   placeholder="可选，如 73"
                   list={datalistId}
                   value={targetId}

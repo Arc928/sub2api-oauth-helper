@@ -8,7 +8,11 @@ import {
 } from "react";
 import clsx from "clsx";
 import { Download, FileJson, FolderOpen, Upload, X } from "lucide-react";
-import { inspectBackupPayload, type BackupInspectionResult } from "@shared/backupInspect";
+import {
+  inspectBackupPayload,
+  isPlainObject,
+  type BackupInspectionResult,
+} from "@shared/backupInspect";
 import type {
   DuplicateStrategy,
   ExportDialogResponse,
@@ -30,7 +34,7 @@ interface BackupFileSource {
 
 interface ParsedFileResult {
   ok: true;
-  data: Record<string, unknown>;
+  data: unknown;
 }
 
 interface ParsedFileError {
@@ -53,7 +57,7 @@ async function readAndParseSource(
     };
   }
   try {
-    const parsed = JSON.parse(text) as Record<string, unknown>;
+    const parsed: unknown = JSON.parse(text);
     return { ok: true, data: parsed };
   } catch {
     return {
@@ -195,6 +199,7 @@ export function BackupView({
   };
 
   const handleSelectSource = async (source: BackupFileSource | null): Promise<void> => {
+    if (backupBusyRef.current) return;
     const seq = ++readSeqRef.current;
     clearPreviewState(true);
     setSelectedSource(source);
@@ -218,10 +223,13 @@ export function BackupView({
     }
 
     const info = inspectBackupPayload(parsed.data);
-    if (!info.ok) {
+    if (!info.ok || !isPlainObject(parsed.data)) {
       setFileBadge({ text: "格式无效", tone: "danger" });
-      setImportMsg({ text: info.error, isError: true });
-      applyFileInfoTransition(info);
+      setImportMsg({
+        text: info.ok ? "备份文件格式无效：根节点必须是 JSON 对象。" : info.error,
+        isError: true,
+      });
+      applyFileInfoTransition(info.ok ? null : info);
       return;
     }
 
@@ -235,6 +243,7 @@ export function BackupView({
   };
 
   const handleFileInputChange = (event: ChangeEvent<HTMLInputElement>): void => {
+    if (backupBusyRef.current) return;
     const file = event.target.files?.[0];
     if (!file) {
       void handleSelectSource(null);
@@ -250,7 +259,7 @@ export function BackupView({
     if (backupBusyRef.current) return;
     try {
       const picked = await onPickBackupFile();
-      if (picked.canceled || picked.content == null) return;
+      if (backupBusyRef.current || picked.canceled || picked.content == null) return;
       if (fileInputRef.current) fileInputRef.current.value = "";
       await handleSelectSource({
         name: picked.file_name || picked.file_path || "backup.json",
@@ -264,6 +273,7 @@ export function BackupView({
   const handleDrop = (event: DragEvent<HTMLDivElement>): void => {
     event.preventDefault();
     setDragOver(false);
+    if (backupBusyRef.current) return;
     const file = event.dataTransfer.files?.[0];
     if (!file) return;
     void handleSelectSource({
@@ -300,11 +310,12 @@ export function BackupView({
       return;
     }
 
-    const readSeq = readSeqRef.current;
+    let readSeq = readSeqRef.current;
     const previewSeq = ++previewSeqRef.current;
     backupBusyRef.current = true;
     setBackupBusy(true);
     try {
+      const hadParsedData = Boolean(selectedSource.parsedData);
       const parsed: ParsedFileResult | ParsedFileError = selectedSource.parsedData
         ? { ok: true, data: selectedSource.parsedData }
         : await readAndParseSource(selectedSource);
@@ -318,12 +329,25 @@ export function BackupView({
       }
 
       const info = inspectBackupPayload(parsed.data);
-      if (!info.ok) {
+      if (!info.ok || !isPlainObject(parsed.data)) {
         clearPreviewState(false);
         setFileBadge({ text: "格式无效", tone: "danger" });
-        setImportMsg({ text: info.error, isError: true });
-        applyFileInfoTransition(info);
+        setImportMsg({
+          text: info.ok ? "备份文件格式无效：根节点必须是 JSON 对象。" : info.error,
+          isError: true,
+        });
+        applyFileInfoTransition(info.ok ? null : info);
         return;
+      }
+
+      if (!hadParsedData) {
+        readSeq = ++readSeqRef.current;
+        selectedSource.parsedData = parsed.data;
+        setFileBadge({
+          text: info.label,
+          tone: info.scope === "all" ? "info" : "success",
+        });
+        applyFileInfoTransition(info, true);
       }
 
       const pureCfg = info.scope === "config";
@@ -503,9 +527,13 @@ export function BackupView({
                 className={clsx("backup-dropzone", dragOver && "is-dragover")}
                 onDragOver={(e) => {
                   e.preventDefault();
-                  setDragOver(true);
+                  if (!backupBusyRef.current) setDragOver(true);
                 }}
-                onDragLeave={() => setDragOver(false)}
+                onDragLeave={(e) => {
+                  if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                    setDragOver(false);
+                  }
+                }}
                 onDrop={handleDrop}
               >
                 <div className="backup-file-controls">
@@ -519,7 +547,10 @@ export function BackupView({
                     选择备份文件
                   </button>
 
-                  <label className="btn btn-ghost btn-sm" style={{ cursor: "pointer" }}>
+                  <label
+                    className={clsx("btn btn-ghost btn-sm", backupBusy && "is-disabled")}
+                    style={{ cursor: backupBusy ? "not-allowed" : "pointer" }}
+                  >
                     <FileJson size={13} />
                     <span>浏览本地 JSON</span>
                     <input
@@ -528,6 +559,7 @@ export function BackupView({
                       accept=".json,application/json"
                       aria-label="备份或配置文件"
                       className="backup-file-hidden"
+                      disabled={backupBusy}
                       onChange={handleFileInputChange}
                     />
                   </label>
@@ -537,6 +569,7 @@ export function BackupView({
                       type="button"
                       className="btn btn-ghost btn-xs"
                       aria-label="清除已选文件"
+                      disabled={backupBusy}
                       onClick={() => void handleSelectSource(null)}
                     >
                       <X size={12} />
