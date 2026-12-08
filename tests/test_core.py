@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
+import os
 import stat
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -36,7 +38,7 @@ from app.oauth_runner import (
     parse_callback_url,
     parse_proxy_settings,
 )
-from app.storage import StateStore, StorageLoadError
+from app.storage import StateStore, StorageError, StorageLoadError
 from app.sub2api_client import Sub2APIClient, Sub2APIError, UncertainRemoteResult
 from app.totp_utils import generate_totp, normalize_totp_secret, parse_batch_accounts
 
@@ -288,9 +290,8 @@ def test_state_store_persistence_and_permissions(tmp_path: Path) -> None:
     )
     assert entry.totp_secret == "JBSWY3DPEHPK3PXP"
 
-    # Check 0600 permissions on state.json
-    mode = stat.S_IMODE(state_file.stat().st_mode)
-    assert mode == 0o600
+    if os.name != "nt":
+        assert stat.S_IMODE(state_file.stat().st_mode) == 0o600
 
     store.record_run_result(entry.id, status="success", message="重登成功 #73", sub2api_account_id=73)
     updated = store.update_account(entry.id, AccountUpdateRequest(display_name="plus"))
@@ -307,6 +308,121 @@ def test_state_store_persistence_and_permissions(tmp_path: Path) -> None:
 
     assert reloaded.delete_account(entry.id) is True
     assert reloaded.list_accounts() == []
+
+
+def test_recover_uses_plain_hard_link_without_follow_symlinks_support(tmp_path, monkeypatch):
+    path = tmp_path / "state.json"
+    path.write_bytes(b"corrupt state")
+    store = StateStore(path)
+    links = []
+
+    def link(src, dst):
+        links.append((src, dst))
+        dst.write_bytes(src.read_bytes())
+
+    monkeypatch.setattr(os, "link", link)
+    monkeypatch.setattr(os, "supports_follow_symlinks", set())
+    archive = tmp_path / store.recover("reset")["archived_file"]
+
+    assert links == [(path, archive)]
+    assert archive.read_bytes() == b"corrupt state"
+    assert not StateStore(path).get_storage_status()["load_error"]
+
+
+@pytest.mark.parametrize("link_error", [
+    NotImplementedError(),
+    OSError(errno.EXDEV, "cross-device link"),
+    PermissionError(errno.EPERM, "hard links forbidden"),
+    OSError(errno.ENOTSUP, "hard links unsupported"),
+    OSError(errno.EOPNOTSUPP, "hard links unsupported"),
+])
+def test_recover_copies_original_when_hard_link_fails(tmp_path, monkeypatch, link_error):
+    path = tmp_path / "state.json"
+    original = b"corrupt state\xff"
+    path.write_bytes(original)
+    store = StateStore(path)
+
+    def fail_link(src, dst, *, follow_symlinks):
+        assert follow_symlinks is False
+        raise link_error
+
+    monkeypatch.setattr(os, "link", fail_link)
+    monkeypatch.setattr(os, "supports_follow_symlinks", {fail_link})
+    archive = tmp_path / store.recover("reset")["archived_file"]
+
+    assert archive.read_bytes() == original
+    if os.name != "nt":
+        assert stat.S_IMODE(archive.stat().st_mode) == 0o600
+    assert not StateStore(path).get_storage_status()["load_error"]
+
+
+@pytest.mark.parametrize("supports_no_follow", [True, False])
+def test_recover_archives_symlink_without_touching_its_target(tmp_path, monkeypatch, supports_no_follow):
+    path = tmp_path / "state.json"
+    path.write_bytes(b"corrupt state")
+    store = StateStore(path)
+    target = tmp_path / "external.json"
+    target.write_bytes(b"external data")
+    path.unlink()
+    try:
+        path.symlink_to(target.name)
+    except (OSError, NotImplementedError):
+        pytest.skip("creating symlinks is unavailable")
+
+    def link(src, dst, *, follow_symlinks):
+        assert supports_no_follow and follow_symlinks is False
+        raise NotImplementedError
+
+    open_path = Path.open
+
+    def forbid_symlink_read(self, *args, **kwargs):
+        assert self != target and not self.is_symlink()
+        return open_path(self, *args, **kwargs)
+
+    monkeypatch.setattr(os, "link", link)
+    monkeypatch.setattr(os, "supports_follow_symlinks", {link} if supports_no_follow else set())
+    monkeypatch.setattr(Path, "open", forbid_symlink_read)
+    archive = tmp_path / store.recover("reset")["archived_file"]
+
+    assert archive.is_symlink()
+    assert archive.readlink() == Path(target.name)
+    assert not path.is_symlink()
+    with open_path(target, "rb") as handle:
+        assert handle.read() == b"external data"
+
+
+def test_recover_without_a_primary_file_does_not_create_archive(tmp_path):
+    path = tmp_path / "state.json"
+    path.with_suffix(".json.bak").write_text('{"config":{},"accounts":[]}', encoding="utf-8")
+    store = StateStore(path)
+
+    assert store.recover("restore_backup") == {"archived_file": None}
+    assert path.exists()
+    assert not list(tmp_path.glob("*.unreadable.*"))
+
+
+@pytest.mark.parametrize("failing_write", ["archive", "primary"])
+def test_recover_preserves_original_when_copy_or_replacement_fails(tmp_path, monkeypatch, failing_write):
+    path = tmp_path / "state.json"
+    path.write_bytes(b"corrupt state")
+    store = StateStore(path)
+    atomic_write = store._atomic_write
+
+    def fail_link(*args, **kwargs):
+        raise NotImplementedError
+
+    def fail_write(destination, content):
+        if (destination == path) == (failing_write == "primary"):
+            raise PermissionError(errno.EACCES, "write refused")
+        atomic_write(destination, content)
+
+    monkeypatch.setattr(os, "link", fail_link)
+    monkeypatch.setattr(store, "_atomic_write", fail_write)
+    with pytest.raises(StorageError, match="PermissionError"):
+        store.recover("reset")
+
+    assert path.read_bytes() == b"corrupt state"
+    assert store.get_storage_status()["load_error"]
 
 
 def test_sub2api_client_mocked_flows() -> None:

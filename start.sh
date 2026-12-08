@@ -57,6 +57,8 @@ fi
 echo "Sub2API OAuth Helper 已启动: ${URL}"
 if command -v open >/dev/null 2>&1; then
   open "$URL" >/dev/null 2>&1 || true
+elif command -v xdg-open >/dev/null 2>&1; then
+  xdg-open "$URL" >/dev/null 2>&1 || true
 fi
 
 wait "$SERVER_PID"

@@ -4,18 +4,41 @@
 
 ## 特性与安全边界
 
-- **本地运行、凭据不出本机**：服务端仅监听 `127.0.0.1:8787`，配置与账号数据保存在 `data/state.json`（权限 `0600`）。
+- **本地运行、凭据不出本机**：服务端仅监听 `127.0.0.1:8787`，配置与账号数据保存在 `data/state.json`。`0600` 文件权限仅适用于 macOS / Linux。Windows 上不会自动设置等效的 NTFS ACL，多用户机器请限制数据目录的访问权限。
 - **无后台自动扫描**：仅在你点击「测试连接并加载分组/代理」或主动触发某账号登录时，才请求 Sub2API。
 - **独立隔离、默认后台隐藏的真实 Chrome**：每个账号使用独立的临时 Playwright 浏览器上下文（不串号、不污染日常浏览器）。默认开启「后台静默登录（`headless_login`）」，启动常规有头 Chrome 后立即在后台隐藏（macOS 通过精确进程 PID 调用 AppKit 隐藏并恢复原前台应用焦点，Dock 栏仍会显示图标；其他平台或失败时降级为 CDP 最小化），正常自动流程不打断操作；也可在配置中关闭以始终前台显示，或在后台运行时点击控制台「显示 Chrome 窗口」随时拉到前台。
 - **合规人机边界与同页热切**：后台运行遇到 Cloudflare / 人机验证、邮箱验证码、未配置 2FA 密钥、需要手动确认的工作区/授权页，或表单提交/未知页面停留超时时，会自动暂停并**保留当前页面直接将 Chrome 窗口切到前台**（不重开浏览器、不重填表单、不重发邮箱验证码），由你手动完成；人机验证日志会附带脱敏的命中维度（`url`/`iframe`/`text`/`title`）。工作区与 OAuth 授权页默认保留当前选中的默认工作区并自动点击「继续」（可在配置中关闭改为手动选择），完成后自动拦截 `localhost:1455/auth/callback`（不占用本地 `1455` 端口）并回写 Sub2API。
 
 ## 快速启动
 
+安装 `uv` 后，进入仓库目录。
+
+**macOS / Linux**
+
 ```bash
-cd sub2api-oauth-helper
 uv sync --python 3.12
 ./start.sh
 ```
+
+Linux 需要桌面或图形环境，才能显示登录所需的浏览器窗口。
+
+**Windows**
+
+首次运行建议先同步环境，避免启动脚本等待依赖下载超时：
+
+```powershell
+uv sync --python 3.12
+```
+
+之后在 PowerShell 中运行 `.\start.ps1`，在 CMD 中运行 `start.bat`，也可以双击 `start.bat`。还可以在终端直接启动服务：
+
+```text
+uv run --python 3.12 uvicorn app.main:app --host 127.0.0.1 --port 8787
+```
+
+Windows 上请勿添加 `--reload` 或 `--workers`，以便 Playwright 启动异步子进程。
+
+未安装 Chrome 时，可以运行 `uv run playwright install chromium` 安装 Chromium。
 
 打开浏览器访问 `http://127.0.0.1:8787`。
 
