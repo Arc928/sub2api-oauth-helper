@@ -472,3 +472,732 @@ test("polling is serial and countdown changes preserve account row nodes", async
   assert.equal(timeouts.length, 0);
   assert.doesNotMatch(rows.html, /row-running/);
 });
+
+test("backup panel and config shortcut controls exist without breaking config card structure", () => {
+  const html = readFileSync(new URL("../app/static/index.html", import.meta.url), "utf8");
+  const backupCard = html.match(/<details\b[^>]*id="backup-details"[^>]*>[\s\S]*?<\/details>/)?.[0];
+  assert(backupCard, "missing #backup-details");
+  assert.match(backupCard, /class="chevron-icon"/);
+  assert.match(backupCard, /本地配置与备份/);
+  assert.match(backupCard, /仅配置 \/ 完整备份/);
+  for (const id of [
+    "backup-export-scope",
+    "backup-export-include-secrets",
+    "backup-export-hint",
+    "backup-unsaved-hint",
+    "backup-export",
+    "backup-file",
+    "backup-file-badge",
+    "backup-config",
+    "backup-keep-api-key",
+    "backup-import-accounts",
+    "backup-strategy",
+    "backup-preview",
+    "backup-import",
+    "backup-msg",
+    "backup-preview-panel",
+  ]) {
+    assert.match(backupCard, new RegExp(`id="${id}"`), `missing #${id} in #backup-details`);
+  }
+  assert.match(
+    backupCard,
+    /id="backup-export"[^>]*href="\/api\/storage\/export\?scope=config&include_secrets=false"/,
+  );
+
+  const configCard = html.match(/<details\b[^>]*id="config-details"[^>]*>[\s\S]*?<\/details>/)?.[0];
+  assert(configCard, "missing #config-details");
+  assert.equal((configCard.match(/<details\b/g) || []).length, 1, "must not nest <details> in #config-details");
+  assert.match(
+    configCard,
+    /id="btn-open-config-backup"[\s\S]*id="cfg-msg"><\/span>\s*<\/div>\s*<div\b[^>]*id="connection-results"/,
+  );
+
+  const { node, run } = loadApp();
+  const { openConfigBackupPanel } = run("({ openConfigBackupPanel })");
+  let scrolled = null;
+  node("backup-details").open = false;
+  node("backup-details").scrollIntoView = (opts) => { scrolled = opts; };
+  node("backup-export-scope").value = "all";
+  node("backup-export-include-secrets").checked = false;
+  openConfigBackupPanel();
+  assert.equal(node("backup-details").open, true);
+  assert.equal(node("backup-export-scope").value, "config");
+  assert.equal(node("backup-export").href, "/api/storage/export?scope=config&include_secrets=false");
+  assert.deepEqual({ ...scrolled }, { behavior: "smooth", block: "nearest" });
+});
+
+test("syncBackupExportLink tracks redacted/plain config options and forces secrets for full backup", () => {
+  const { node, run } = loadApp();
+  const { syncBackupExportLink } = run("({ syncBackupExportLink })");
+  const scope = node("backup-export-scope");
+  const secrets = node("backup-export-include-secrets");
+  const link = node("backup-export");
+  const hint = node("backup-export-hint");
+
+  scope.value = "config";
+  secrets.checked = false;
+  syncBackupExportLink();
+  assert.equal(link.href, "/api/storage/export?scope=config&include_secrets=false");
+  assert.match(link.textContent, /脱敏/);
+  assert.equal(secrets.disabled, false);
+  assert.match(hint.textContent, /脱敏/);
+
+  // Switching to all from unchecked config forces checked & disabled, then restores false
+  scope.value = "all";
+  syncBackupExportLink();
+  assert.equal(secrets.checked, true);
+  assert.equal(secrets.disabled, true);
+  assert.equal(link.href, "/api/storage/export?scope=all&include_secrets=true");
+  assert.match(link.textContent, /完整备份/);
+
+  scope.value = "config";
+  syncBackupExportLink();
+  assert.equal(secrets.checked, false);
+  assert.equal(secrets.disabled, false);
+  assert.equal(link.href, "/api/storage/export?scope=config&include_secrets=false");
+
+  // Checking secrets under config is remembered across switching to all and back
+  secrets.checked = true;
+  syncBackupExportLink();
+  assert.equal(link.href, "/api/storage/export?scope=config&include_secrets=true");
+  assert.match(link.textContent, /明文密钥/);
+
+  scope.value = "all";
+  syncBackupExportLink();
+  assert.equal(secrets.checked, true);
+  assert.equal(secrets.disabled, true);
+  // Repeated sync while still in all must not forget saved config choice
+  syncBackupExportLink();
+
+  scope.value = "config";
+  syncBackupExportLink();
+  assert.equal(secrets.checked, true);
+  assert.equal(secrets.disabled, false);
+  assert.equal(link.href, "/api/storage/export?scope=config&include_secrets=true");
+});
+
+test("inspectBackupPayload classifies valid formats and reports Chinese errors for invalid payloads", () => {
+  const { run } = loadApp();
+  const { inspectBackupPayload } = run("({ inspectBackupPayload })");
+
+  const full = inspectBackupPayload({
+    version: 1,
+    scope: "all",
+    config: { base_url: "https://sub.example.com", api_key: "sk-123" },
+    accounts: [{ email: "a@example.com" }, { email: "b@example.com" }],
+  });
+  assert.equal(full.ok, true);
+  assert.equal(full.scope, "all");
+  assert.equal(full.accountCount, 2);
+  assert.equal(full.hasApiKey, true);
+  assert.match(full.label, /完整备份.*2/);
+
+  // Legacy state.json without version or scope
+  const legacy = inspectBackupPayload({ config: { base_url: "" }, accounts: [] });
+  assert.equal(legacy.ok, true);
+  assert.equal(legacy.scope, "all");
+  assert.equal(legacy.accountCount, 0);
+  assert.equal(legacy.hasApiKey, false);
+
+  // Wrapped pure config (redacted & with secrets & accounts: null)
+  const cfgRedacted = inspectBackupPayload({
+    version: 1,
+    scope: "config",
+    secrets_redacted: true,
+    config: { base_url: "https://sub.example.com", api_key: "" },
+  });
+  assert.equal(cfgRedacted.ok, true);
+  assert.equal(cfgRedacted.scope, "config");
+  assert.equal(cfgRedacted.hasApiKey, false);
+  assert.equal(cfgRedacted.secretsRedacted, true);
+
+  const cfgPlain = inspectBackupPayload({
+    version: 1,
+    scope: "config",
+    secrets_redacted: false,
+    config: { base_url: "https://sub.example.com", api_key: "secret" },
+    accounts: null,
+  });
+  assert.equal(cfgPlain.ok, true);
+  assert.equal(cfgPlain.scope, "config");
+  assert.equal(cfgPlain.hasApiKey, true);
+  assert.equal(cfgPlain.secretsRedacted, false);
+
+  // Bare Sub2APIConfig object
+  const bare = inspectBackupPayload({ base_url: "https://sub.example.com", default_concurrency: 5 });
+  assert.equal(bare.ok, true);
+  assert.equal(bare.scope, "config");
+  assert.equal(bare.isBare, true);
+  assert.equal(bare.hasApiKey, false);
+
+  // Invalid roots
+  for (const invalid of [null, [], "str", 123, true]) {
+    const res = inspectBackupPayload(invalid);
+    assert.equal(res.ok, false);
+    assert.equal(res.error, "备份文件格式无效：根节点必须是 JSON 对象。");
+  }
+
+  // Empty object & unknown fields
+  assert.match(inspectBackupPayload({}).error, /为空对象/);
+  assert.match(inspectBackupPayload({ base_url: "https://x.com", extra_key: 1 }).error, /未识别字段.*extra_key/);
+  assert.match(inspectBackupPayload({ version: 1, base_url: "https://x.com" }).error, /未识别字段.*version/);
+
+  // Bad version & scope & conflicts
+  for (const badVersion of [0, 2, "1", true, null, 1.5]) {
+    assert.match(inspectBackupPayload({ version: badVersion, config: {} }).error, /不支持此备份版本/);
+  }
+  assert.match(inspectBackupPayload({ scope: "partial", config: {} }).error, /不支持此备份范围/);
+  assert.match(inspectBackupPayload({ scope: "config", config: {}, accounts: [] }).error, /不应包含账号列表/);
+  assert.match(inspectBackupPayload({ scope: "all", config: {} }).error, /缺少账号列表/);
+  assert.match(inspectBackupPayload({ scope: "all", config: {}, accounts: null }).error, /缺少账号列表/);
+  assert.match(inspectBackupPayload({ config: "bad" }).error, /config 字段必须是 JSON 对象/);
+  assert.match(inspectBackupPayload({ config: {}, accounts: "bad" }).error, /accounts 字段必须是数组/);
+});
+
+test("hasUnsavedConfigChanges compares form values with deduped ordered default_group_ids", () => {
+  const { node, run } = loadApp();
+  const { renderConfig, hasUnsavedConfigChanges, updateBackupUnsavedHint } = run(
+    "({ renderConfig, hasUnsavedConfigChanges, updateBackupUnsavedHint })",
+  );
+  const baseCfg = {
+    base_url: "https://sub2api.example.com",
+    auth_mode: "api_key",
+    api_key: "sk-live",
+    default_group_ids: [1, 2],
+    default_proxy_id: 5,
+    default_concurrency: 3,
+    default_priority: 50,
+    enable_schedulable_after_reauth: true,
+    auto_fill_credentials: true,
+    auto_confirm_workspace_consent: true,
+    local_browser_proxy: "http://127.0.0.1:7890",
+  };
+
+  renderConfig(baseCfg);
+  assert.equal(hasUnsavedConfigChanges(), false);
+  assert(node("backup-unsaved-hint").classes.has("hidden"));
+
+  // Duplicate group IDs preserving order and trailing slash on base_url do not trigger dirty hint
+  node("cfg-group-ids-raw").value = "1, 2, 1";
+  node("cfg-base-url").value = "https://sub2api.example.com/";
+  updateBackupUnsavedHint();
+  assert.equal(hasUnsavedConfigChanges(), false);
+  assert(node("backup-unsaved-hint").classes.has("hidden"));
+
+  // Changing group order marks config as unsaved
+  node("cfg-group-ids-raw").value = "2, 1";
+  updateBackupUnsavedHint();
+  assert.equal(hasUnsavedConfigChanges(), true);
+  assert(!node("backup-unsaved-hint").classes.has("hidden"));
+  assert.match(node("backup-unsaved-hint").textContent, /未保存/);
+
+  // Re-rendering saved config (including resetting default_proxy_id to null) clears hint
+  renderConfig({ ...baseCfg, default_group_ids: [2, 1], default_proxy_id: null });
+  assert.equal(node("cfg-default-proxy").value, "");
+  assert.equal(hasUnsavedConfigChanges(), false);
+  assert(node("backup-unsaved-hint").classes.has("hidden"));
+
+  // Modifying a single field triggers unsaved hint
+  node("cfg-auto-fill").checked = false;
+  updateBackupUnsavedHint();
+  assert.equal(hasUnsavedConfigChanges(), true);
+  assert(!node("backup-unsaved-hint").classes.has("hidden"));
+});
+
+test("renderBackupPreview escapes HTML, formats diffs, redacts api_key, and shows account stats", () => {
+  const { node, run } = loadApp();
+  const { renderBackupPreview } = run("({ renderBackupPreview })");
+  const panel = node("backup-preview-panel");
+
+  renderBackupPreview({
+    preview: true,
+    has_config: true,
+    has_accounts: true,
+    incoming_account_count: 3,
+    will_restore_config: true,
+    will_import_accounts: true,
+    added: 1,
+    overwritten: 1,
+    skipped: 1,
+    duplicates: ["dup<img src=x>@example.com"],
+    blocked: ["lock<script>@example.com"],
+    config_summary: {
+      will_restore: true,
+      changed: true,
+      connection_changed: true,
+      secrets_redacted: true,
+      api_key_action: "cleared",
+      changes: [
+        { field: "base_url", label: "Sub2API <地址>", before: "https://old.example", after: "https://<new>.example" },
+        { field: "auth_mode", label: "鉴权方式", before: "api_key", after: "bearer" },
+        { field: "default_group_ids", label: "默认分组 ID", before: [], after: [1, 4] },
+        { field: "auto_fill_credentials", label: "自动填写凭据", before: true, after: false },
+        { field: "default_proxy_id", label: "默认出站代理 ID", before: null, after: 0 },
+        { field: "api_key", label: "管理员密钥 / Token", before: "raw-secret-never-show", after: "未设置（将清空）", redacted: true },
+      ],
+    },
+  });
+
+  assert(!panel.classes.has("hidden"));
+  assert.doesNotMatch(panel.innerHTML, /<script>|<img|raw-secret-never-show/);
+  assert.match(panel.innerHTML, /Sub2API &lt;地址&gt;/);
+  assert.match(panel.innerHTML, /https:\/\/&lt;new&gt;\.example/);
+  assert.match(panel.innerHTML, /Admin API Key \(x-api-key\)[\s\S]*管理员 JWT \(Bearer Token\)/);
+  assert.match(panel.innerHTML, /空[\s\S]*1, 4/);
+  assert.match(panel.innerHTML, /开启[\s\S]*关闭/);
+  assert.match(panel.innerHTML, /未设置[\s\S]*0/);
+  assert.match(panel.innerHTML, /backup-key-note is-warn[\s\S]*将清空本地现有管理员密钥/);
+  assert.match(panel.innerHTML, /已设置（已脱敏）[\s\S]*未设置（将清空）/);
+  assert.match(panel.innerHTML, /总计 3[\s\S]*新增 1[\s\S]*覆盖 1[\s\S]*跳过 1/);
+  assert.match(panel.innerHTML, /dup&lt;img src=x&gt;@example\.com/);
+  assert.match(panel.innerHTML, /lock&lt;script&gt;@example\.com/);
+
+  // kept_existing + no diff + skipped accounts wording
+  renderBackupPreview({
+    preview: true,
+    has_config: true,
+    has_accounts: true,
+    incoming_account_count: 4,
+    will_restore_config: true,
+    will_import_accounts: false,
+    added: 0,
+    overwritten: 0,
+    skipped: 0,
+    duplicates: [],
+    blocked: [],
+    config_summary: {
+      will_restore: true,
+      changed: false,
+      connection_changed: false,
+      secrets_redacted: true,
+      api_key_action: "kept_existing",
+      changes: [],
+    },
+  });
+  assert.match(panel.innerHTML, /将保留本地现有密钥/);
+  assert.match(panel.innerHTML, /无字段变更/);
+  assert.match(panel.innerHTML, /本次跳过账号导入（文件内含 4 个账号）/);
+
+  // updated action
+  renderBackupPreview({
+    preview: true,
+    has_config: true,
+    has_accounts: false,
+    incoming_account_count: 0,
+    will_restore_config: true,
+    will_import_accounts: false,
+    config_summary: {
+      will_restore: true,
+      changed: true,
+      connection_changed: true,
+      secrets_redacted: false,
+      api_key_action: "updated",
+      changes: [
+        { field: "api_key", label: "管理员密钥 / Token", before: "已设置", after: "已设置（将更新）", redacted: true },
+      ],
+    },
+  });
+  assert.match(panel.innerHTML, /将更新管理员密钥/);
+  assert.match(panel.innerHTML, /已设置（将更新）/);
+  assert.doesNotMatch(panel.innerHTML, /账号队列/);
+});
+
+test("handleBackupFileChange links options by file scope, handles bad JSON in Chinese, and drops stale reads", async () => {
+  const { node, run } = loadApp();
+  const { handleBackupFileChange, syncBackupImportOptions } = run(
+    "({ handleBackupFileChange, syncBackupImportOptions })",
+  );
+  node("backup-config").checked = false;
+  node("backup-keep-api-key").checked = true;
+  node("backup-import-accounts").checked = true;
+  node("backup-strategy").value = "skip";
+
+  // Concurrent reads: first resolves after second, must be ignored
+  let resolveSlow;
+  const slowFile = { text: () => new Promise((resolve) => { resolveSlow = resolve; }) };
+  const pureConfigFile = {
+    text: async () => JSON.stringify({ version: 1, scope: "config", secrets_redacted: true, config: { base_url: "https://a.example" } }),
+  };
+  node("backup-file").files = [slowFile];
+  const firstRead = handleBackupFileChange();
+  node("backup-file").files = [pureConfigFile];
+  await handleBackupFileChange();
+  resolveSlow(JSON.stringify({ config: {}, accounts: [{ email: "stale@example.com" }] }));
+  await firstRead;
+
+  assert.equal(node("backup-config").checked, true);
+  assert.equal(node("backup-keep-api-key").disabled, false);
+  assert.equal(node("backup-import-accounts").checked, false);
+  assert.equal(node("backup-import-accounts").disabled, true);
+  assert.equal(node("backup-strategy").disabled, true);
+  assert.match(node("backup-file-badge").textContent, /纯配置/);
+
+  // Switching to full backup re-enables and defaults import accounts to checked
+  node("backup-file").files = [{
+    text: async () => JSON.stringify({ config: {}, accounts: [{ email: "ok@example.com" }] }),
+  }];
+  await handleBackupFileChange();
+  assert.equal(node("backup-import-accounts").checked, true);
+  assert.equal(node("backup-import-accounts").disabled, false);
+  assert.equal(node("backup-strategy").disabled, false);
+
+  node("backup-import-accounts").checked = false;
+  node("backup-config").checked = false;
+  syncBackupImportOptions();
+  assert.equal(node("backup-strategy").disabled, true);
+  assert.equal(node("backup-keep-api-key").disabled, true);
+
+  // Malformed JSON gives friendly Chinese message without raw SyntaxError
+  node("backup-file").files = [{ text: async () => "{broken json" }];
+  await handleBackupFileChange();
+  assert.equal(node("backup-msg").textContent, "无法解析 JSON 文件，请检查文件内容是否为有效的 JSON 格式。");
+  assert.doesNotMatch(node("backup-msg").textContent, /SyntaxError/i);
+});
+
+for (const connectionChanged of [true, false]) {
+  test(`confirmBackupImport ${connectionChanged ? "resets" : "preserves"} connection cache when connection_changed=${connectionChanged}`, async () => {
+    const requests = [];
+    const nextConfig = {
+      base_url: connectionChanged ? "https://new.example.com" : "https://old.example.com",
+      auth_mode: "api_key",
+      api_key: "sk-key",
+      default_group_ids: [1],
+      default_proxy_id: null,
+      default_concurrency: 5,
+      default_priority: 50,
+      enable_schedulable_after_reauth: true,
+      auto_fill_credentials: true,
+      auto_confirm_workspace_consent: true,
+      local_browser_proxy: "",
+    };
+    const importResponse = (preview) => ({
+      preview,
+      added: 1,
+      overwritten: 0,
+      skipped: 0,
+      duplicates: [],
+      blocked: [],
+      scope: "all",
+      has_config: true,
+      has_accounts: true,
+      incoming_account_count: 1,
+      will_restore_config: true,
+      will_import_accounts: true,
+      config_summary: {
+        will_restore: true,
+        changed: true,
+        connection_changed: connectionChanged,
+        secrets_redacted: false,
+        api_key_action: "unchanged",
+        changes: [{ field: "default_concurrency", label: "默认并发", before: 3, after: 5 }],
+      },
+    });
+    const { node, run } = loadApp({
+      fetch: async (url, options = {}) => {
+        if (url === "/api/storage/import") {
+          const body = JSON.parse(options.body);
+          requests.push(body);
+          return { ok: true, json: async () => importResponse(body.preview) };
+        }
+        if (url === "/api/state") {
+          return {
+            ok: true,
+            json: async () => ({
+              config: nextConfig,
+              accounts: [{ id: "keep", email: "keep@example.com" }],
+              job: null,
+              storage: {},
+            }),
+          };
+        }
+        throw new Error("unexpected url: " + url);
+      },
+    });
+    for (const id of ["storage-recovery", "single-form", "batch-form"]) {
+      node(id).querySelector = () => ({});
+    }
+    const connText = { textContent: "连接成功" };
+    node("conn-status-pill").querySelector = () => connText;
+    node("connection-results").innerHTML = "<div>cached</div>";
+
+    const { state, previewBackupImport, confirmBackupImport, toasts } = run(`
+      const toasts = [];
+      showToast = (text, type) => toasts.push({ text, type });
+      ({ state, previewBackupImport, confirmBackupImport, toasts });
+    `);
+    state.groups = [{ id: 1, name: "g1" }];
+    state.proxies = [{ id: 2, name: "p1" }];
+    state.sub2apiAccounts = [{ id: 9, name: "acct" }];
+    state.connectionResults = { groups: { ok: true, count: 1 } };
+    state.testedConfig = "sig-old";
+    state.selectedIds = new Set(["keep", "removed"]);
+
+    // Missing file error
+    node("backup-file").files = [];
+    await previewBackupImport();
+    assert.equal(node("backup-msg").textContent, "请先选择一个 JSON 备份或配置文件。");
+
+    // Valid preview & import
+    const backup = { version: 1, scope: "all", config: nextConfig, accounts: [{ id: "keep", email: "keep@example.com" }] };
+    node("backup-file").files = [{ text: async () => JSON.stringify(backup) }];
+    node("backup-file").value = "backup.json";
+    node("backup-config").checked = true;
+    node("backup-keep-api-key").checked = true;
+    node("backup-import-accounts").checked = true;
+    node("backup-strategy").value = "overwrite";
+
+    await previewBackupImport();
+    assert.equal(requests.length, 1);
+    assert.deepEqual(requests[0], {
+      backup,
+      strategy: "overwrite",
+      restore_config: true,
+      import_accounts: true,
+      keep_existing_api_key_if_empty: true,
+      preview: true,
+    });
+    assert(!node("backup-import").classes.has("hidden"));
+    assert(!node("backup-preview-panel").classes.has("hidden"));
+    assert.match(node("backup-msg").className, /\bok\b/);
+
+    await confirmBackupImport();
+    assert.equal(requests.length, 2);
+    assert.equal(requests[1].preview, false);
+    assert.deepEqual([...state.selectedIds], ["keep"]);
+    assert.equal(node("backup-file").value, "");
+    assert(node("backup-file-badge").classes.has("hidden"));
+    assert(node("backup-import").classes.has("hidden"));
+    assert(node("backup-preview-panel").classes.has("hidden"));
+    assert.equal(toasts[0].type, "ok");
+
+    if (connectionChanged) {
+      assert.deepEqual([...state.groups], []);
+      assert.deepEqual([...state.proxies], []);
+      assert.deepEqual([...state.sub2apiAccounts], []);
+      assert.deepEqual({ ...state.connectionResults }, {});
+      assert.equal(state.testedConfig, "");
+      assert.equal(node("connection-results").innerHTML, "");
+      assert.equal(connText.textContent, "未测试连接");
+      assert.match(node("conn-status-pill").className, /pill-neutral/);
+    } else {
+      assert.equal(state.groups.length, 1);
+      assert.equal(state.proxies.length, 1);
+      assert.equal(state.sub2apiAccounts.length, 1);
+      assert.equal(state.connectionResults.groups.ok, true);
+      assert.equal(state.testedConfig, "sig-old");
+      assert.equal(node("connection-results").innerHTML, "<div>cached</div>");
+      assert.equal(connText.textContent, "连接成功");
+    }
+  });
+}
+
+test("backup import buttons are disabled while job runs or storage has load_error", () => {
+  const { node, nodes, run } = loadApp();
+  nodes.set("job-stepper", null);
+  for (const id of ["storage-recovery", "single-form", "batch-form"]) {
+    node(id).querySelector = () => ({});
+  }
+  const { renderJob, renderStorage } = run("({ renderJob, renderStorage })");
+
+  renderStorage({});
+  renderJob({ running: false, step: "idle", total_count: 0, items: [], events: [] });
+  assert.equal(node("backup-preview").disabled, false);
+  assert.equal(node("backup-import").disabled, false);
+  assert(!node("backup-export").classes.has("hidden"));
+
+  // Running job disables preview/import while leaving export visible
+  renderJob({ running: true, step: "launching", total_count: 1, current_index: 1, current_email: "a@example.com", items: [], events: [] });
+  assert.equal(node("backup-preview").disabled, true);
+  assert.equal(node("backup-import").disabled, true);
+  assert(!node("backup-export").classes.has("hidden"));
+
+  // Job stops -> re-enabled
+  renderJob({ running: false, step: "done", total_count: 1, completed_count: 1, failed_count: 0, cancelled_count: 0, reconcile_count: 0, items: [], events: [] });
+  assert.equal(node("backup-preview").disabled, false);
+  assert.equal(node("backup-import").disabled, false);
+
+  // Storage load_error hides export and disables preview/import
+  renderStorage({ load_error: "状态文件损坏" });
+  assert(node("backup-export").classes.has("hidden"));
+  assert.equal(node("backup-preview").disabled, true);
+  assert.equal(node("backup-import").disabled, true);
+
+  // Recovery while job still running keeps buttons disabled
+  renderJob({ running: true, step: "launching", total_count: 1, current_index: 1, current_email: "a@example.com", items: [], events: [] });
+  renderStorage({});
+  assert(!node("backup-export").classes.has("hidden"));
+  assert.equal(node("backup-preview").disabled, true);
+  assert.equal(node("backup-import").disabled, true);
+});
+
+test("leaving a pure config file restores the prior #backup-config preference", async () => {
+  const { node, run } = loadApp();
+  const { state, handleBackupFileChange, syncBackupImportOptions } = run(
+    "({ state, handleBackupFileChange, syncBackupImportOptions })",
+  );
+  const pureFile = (url) => ({
+    text: async () => JSON.stringify({ version: 1, scope: "config", secrets_redacted: true, config: { base_url: url } }),
+  });
+  const fullFile = () => ({
+    text: async () => JSON.stringify({ config: { base_url: "https://full.example" }, accounts: [{ email: "a@example.com" }] }),
+  });
+
+  // Case 1: initial false -> pure config -> full backup restores false
+  node("backup-config").checked = false;
+  node("backup-keep-api-key").checked = true;
+  node("backup-import-accounts").checked = true;
+  node("backup-file").files = [pureFile("https://one.example")];
+  await handleBackupFileChange();
+  assert.equal(node("backup-config").checked, true);
+  assert.equal(state.backupPrevRestoreConfig, false);
+  assert.equal(node("backup-import-accounts").checked, false);
+
+  node("backup-file").files = [fullFile()];
+  await handleBackupFileChange();
+  assert.equal(node("backup-config").checked, false);
+  assert.equal(node("backup-keep-api-key").disabled, true);
+  assert.equal(node("backup-import-accounts").checked, true);
+  assert.equal(state.backupPrevRestoreConfig, null);
+
+  // Case 2: initial false -> pure config -> clear file restores false
+  node("backup-file").files = [pureFile("https://two.example")];
+  await handleBackupFileChange();
+  assert.equal(node("backup-config").checked, true);
+  node("backup-file").files = [];
+  await handleBackupFileChange();
+  assert.equal(node("backup-config").checked, false);
+  assert.equal(node("backup-import-accounts").checked, true);
+  assert.equal(state.backupPrevRestoreConfig, null);
+
+  // Case 3: initial true -> pure config -> manual uncheck -> second pure config -> full backup restores original true
+  node("backup-config").checked = true;
+  node("backup-file").files = [pureFile("https://three.example")];
+  await handleBackupFileChange();
+  assert.equal(node("backup-config").checked, true);
+  assert.equal(state.backupPrevRestoreConfig, true);
+
+  node("backup-config").checked = false;
+  syncBackupImportOptions();
+  assert.equal(state.backupPrevRestoreConfig, true);
+
+  node("backup-file").files = [pureFile("https://four.example")];
+  await handleBackupFileChange();
+  assert.equal(node("backup-config").checked, true);
+  assert.equal(state.backupPrevRestoreConfig, true);
+
+  node("backup-file").files = [fullFile()];
+  await handleBackupFileChange();
+  assert.equal(node("backup-config").checked, true);
+  assert.equal(node("backup-keep-api-key").disabled, false);
+  assert.equal(node("backup-import-accounts").checked, true);
+  assert.equal(state.backupPrevRestoreConfig, null);
+
+  // Case 4: initial false -> two consecutive pure configs -> invalid file restores original false
+  node("backup-config").checked = false;
+  node("backup-file").files = [pureFile("https://five.example")];
+  await handleBackupFileChange();
+  node("backup-file").files = [pureFile("https://six.example")];
+  await handleBackupFileChange();
+  assert.equal(state.backupPrevRestoreConfig, false);
+  node("backup-file").files = [{ text: async () => "{bad json" }];
+  await handleBackupFileChange();
+  assert.equal(node("backup-config").checked, false);
+  assert.equal(node("backup-import-accounts").checked, true);
+  assert.equal(state.backupPrevRestoreConfig, null);
+});
+
+test("confirmBackupImport clears payload immediately and warns when refreshState fails after write", async () => {
+  let importCalls = 0;
+  const { node, run } = loadApp({
+    fetch: async (url) => {
+      if (url === "/api/storage/import") {
+        importCalls++;
+        return {
+          ok: true,
+          json: async () => ({
+            preview: false,
+            added: 2,
+            overwritten: 0,
+            skipped: 0,
+            duplicates: [],
+            blocked: [],
+            scope: "all",
+            has_config: true,
+            has_accounts: true,
+            incoming_account_count: 2,
+            will_restore_config: true,
+            will_import_accounts: true,
+            config_summary: {
+              will_restore: true,
+              changed: true,
+              connection_changed: true,
+              secrets_redacted: false,
+              api_key_action: "unchanged",
+              changes: [{ field: "base_url", label: "Sub2API 地址", before: "https://a.example", after: "https://b.example" }],
+            },
+          }),
+        };
+      }
+      if (url === "/api/state") {
+        throw new Error("网络超时");
+      }
+      throw new Error("unexpected url: " + url);
+    },
+  });
+  const connText = { textContent: "连接成功" };
+  node("conn-status-pill").querySelector = () => connText;
+  node("connection-results").innerHTML = "<div>old</div>";
+
+  const { state, confirmBackupImport, toasts } = run(`
+    const toasts = [];
+    showToast = (text, type) => toasts.push({ text, type });
+    ({ state, confirmBackupImport, toasts });
+  `);
+  state.groups = [{ id: 1, name: "g1" }];
+  state.backupPayload = {
+    backup: { version: 1, scope: "all", config: {}, accounts: [] },
+    strategy: "keep_both",
+    restore_config: true,
+    import_accounts: true,
+    keep_existing_api_key_if_empty: true,
+  };
+  state.backupFileInfo = { ok: true, scope: "config" };
+  state.backupLastFileInfo = state.backupFileInfo;
+  state.backupPrevRestoreConfig = false;
+  node("backup-config").checked = true;
+  node("backup-file").value = "backup.json";
+  node("backup-import").classList.remove("hidden");
+  node("backup-preview-panel").classList.remove("hidden");
+
+  await confirmBackupImport();
+  assert.equal(importCalls, 1);
+  assert.equal(state.backupPayload, null);
+  assert.equal(state.backupFileInfo, null);
+  assert.equal(state.backupLoadedFile, null);
+  assert.equal(node("backup-file").value, "");
+  assert(node("backup-file-badge").classes.has("hidden"));
+  assert(node("backup-import").classes.has("hidden"));
+  assert(node("backup-preview-panel").classes.has("hidden"));
+  assert.deepEqual([...state.groups], []);
+  assert.equal(connText.textContent, "未测试连接");
+  assert.equal(node("backup-config").checked, false);
+  assert.equal(state.backupPrevRestoreConfig, null);
+
+  assert.match(node("backup-msg").textContent, /导入完成.*但刷新页面状态失败：网络超时，请手动刷新页面。/);
+  assert.match(node("backup-msg").className, /\berr\b/);
+  assert.equal(toasts.length, 1);
+  assert.equal(toasts[0].type, "warn");
+  assert.match(toasts[0].text, /导入完成.*刷新页面状态失败：网络超时/);
+
+  // Calling confirmBackupImport again must not re-send POST /api/storage/import
+  await confirmBackupImport();
+  assert.equal(importCalls, 1);
+});
+
+test(".backup-hint does not override top spacing utility classes like .mt-6 and .mt-8", () => {
+  const css = readFileSync(new URL("../app/static/styles.css", import.meta.url), "utf8");
+  const rule = css.match(/\.backup-hint\s*\{([^}]*)\}/)?.[1];
+  assert(rule, "missing .backup-hint rule in styles.css");
+  assert.doesNotMatch(rule, /(^|;)\s*margin\s*:/);
+  assert.doesNotMatch(rule, /(^|;)\s*margin-top\s*:/);
+});

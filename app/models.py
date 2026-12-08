@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Literal, Optional
+from typing import Annotated, Any, Literal, Optional
 from pydantic import BaseModel, Field, field_validator
 
 PositiveId = Annotated[int, Field(ge=1)]
 Concurrency = Annotated[int, Field(ge=0, le=1000)]
 Priority = Annotated[int, Field(ge=0, le=10000)]
 Nonempty = Annotated[str, Field(min_length=1)]
+ExportScope = Literal["all", "config"]
 
 
 def normalize_base_url(url: str) -> str:
@@ -22,7 +23,7 @@ class Sub2APIConfig(BaseModel):
     base_url: str = ""
     auth_mode: Literal["api_key", "bearer"] = "api_key"
     api_key: str = ""
-    default_group_ids: list[int] = Field(default_factory=list)
+    default_group_ids: list[PositiveId] = Field(default_factory=list)
     default_proxy_id: Optional[int] = Field(default=None, ge=1)
     default_concurrency: int = Field(default=3, ge=0, le=1000)
     default_priority: int = Field(default=50, ge=0, le=10000)
@@ -40,6 +41,18 @@ class Sub2APIConfig(BaseModel):
     @classmethod
     def _strip_text(cls, value: str) -> str:
         return value.strip()
+
+    @field_validator("default_group_ids", mode="before")
+    @classmethod
+    def _reject_boolean_group_ids(cls, value: Any) -> Any:
+        if isinstance(value, (list, tuple)) and any(isinstance(group_id, bool) for group_id in value):
+            raise ValueError("默认分组 ID 必须为正整数。")
+        return value
+
+    @field_validator("default_group_ids")
+    @classmethod
+    def _unique_default_group_ids(cls, value: list[int]) -> list[int]:
+        return list(dict.fromkeys(value))
 
 
 class RunResult(BaseModel):
@@ -187,6 +200,8 @@ class ImportStorageRequest(BaseModel):
     strategy: Literal["skip", "overwrite", "keep_both"] = "skip"
     preview: bool = True
     restore_config: bool = False
+    import_accounts: bool = True
+    keep_existing_api_key_if_empty: bool = True
 
 
 Resource = Literal["groups", "proxies", "openai_accounts"]

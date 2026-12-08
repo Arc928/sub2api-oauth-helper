@@ -1,7 +1,10 @@
 """Regression coverage for batch recovery, diagnostics, and local import."""
 
 import asyncio
+import json
+import re
 from contextlib import asynccontextmanager
+from datetime import datetime
 from types import SimpleNamespace
 
 import httpx
@@ -779,6 +782,289 @@ def test_versioned_backup_preview_and_restore(tmp_path, strategy, added, overwri
         assert store.get_config().base_url == "https://restored.example"
         if added or overwritten:
             assert store.list_accounts()[-1].password == "restored"
+
+
+def test_export_backup_scopes_and_secret_options(tmp_path):
+    store, entry, runner = configured_runner(tmp_path)
+    with TestClient(create_app(store, runner)) as client:
+        full = client.get("/api/storage/export")
+        assert full.status_code == 200
+        backup = full.json()
+        exported_at = datetime.fromisoformat(backup.pop("exported_at"))
+        assert exported_at.utcoffset() is not None and exported_at.microsecond == 0
+        assert backup == {
+            "version": 1, "scope": "all", "secrets_redacted": False,
+            "config": CONFIG.model_dump(), "accounts": [entry.model_dump()],
+        }
+        assert re.fullmatch(r'attachment; filename="sub2api-helper-backup-\d{8}-\d{6}\.json"',
+                            full.headers["Content-Disposition"])
+        assert full.headers["Cache-Control"] == "no-store"
+
+        for include_secrets in (False, True):
+            response = client.get("/api/storage/export", params={"scope": "config", "include_secrets": include_secrets})
+            assert response.status_code == 200
+            backup = response.json()
+            assert datetime.fromisoformat(backup.pop("exported_at")).utcoffset() is not None
+            assert backup == {
+                "version": 1, "scope": "config", "secrets_redacted": not include_secrets,
+                "config": {**CONFIG.model_dump(), "api_key": CONFIG.api_key if include_secrets else ""},
+            }
+            assert re.fullmatch(r'attachment; filename="sub2api-helper-config-\d{8}-\d{6}\.json"',
+                                response.headers["Content-Disposition"])
+            assert response.headers["Cache-Control"] == "no-store"
+
+        response = client.get("/api/storage/export", params={"scope": "all", "include_secrets": False})
+        assert response.status_code == 400
+        assert "完整备份包含账号登录凭据" in response.json()["detail"]
+        assert client.get("/api/storage/export", params={"scope": "unknown"}).status_code == 422
+
+
+@pytest.mark.parametrize("wrapped,keep_key", [(True, True), (False, False)])
+def test_import_config_only_previews_and_restores_key_policy(tmp_path, wrapped, keep_key):
+    store, entry, runner = configured_runner(tmp_path)
+    saved = store.file_path.read_bytes()
+    config = {**CONFIG.model_dump(), "api_key": "", "base_url": " https://restored.example/ "}
+    backup = {"version": 1, "scope": "config", "secrets_redacted": True, "config": config} if wrapped else config
+    payload = {"backup": backup, "restore_config": True}
+    if not keep_key:
+        payload["keep_existing_api_key_if_empty"] = False
+    changes = [{"field": "base_url", "label": "Sub2API 地址", "before": BASE, "after": "https://restored.example"}]
+    if not keep_key:
+        changes.append({
+            "field": "api_key", "label": "管理员密钥 / Token", "before": "已设置",
+            "after": "未设置（将清空）", "redacted": True,
+        })
+
+    with TestClient(create_app(store, runner)) as client:
+        preview = client.post("/api/storage/import", json=payload)
+        assert preview.status_code == 200
+        assert CONFIG.api_key not in preview.text
+        report = preview.json()
+        assert report == {
+            "preview": True, "added": 0, "overwritten": 0, "skipped": 0, "duplicates": [], "blocked": [],
+            "scope": "config", "has_config": True, "has_accounts": False, "incoming_account_count": 0,
+            "will_restore_config": True, "will_import_accounts": False,
+            "config_summary": {
+                "will_restore": True, "changed": True, "connection_changed": True,
+                "incoming_base_url": "https://restored.example", "incoming_has_api_key": False,
+                "secrets_redacted": wrapped, "api_key_action": "kept_existing" if keep_key else "cleared",
+                "changes": changes,
+            },
+        }
+        assert store.file_path.read_bytes() == saved
+        assert store.get_config() == CONFIG and store.list_accounts() == [entry]
+
+        restored = client.post("/api/storage/import", json={**payload, "preview": False})
+        assert restored.status_code == 200
+        assert CONFIG.api_key not in restored.text
+        assert restored.json() == {**report, "preview": False}
+    reloaded = StateStore(store.file_path)
+    assert reloaded.get_config().base_url == "https://restored.example"
+    assert reloaded.get_config().api_key == (CONFIG.api_key if keep_key else "")
+    assert reloaded.list_accounts() == [entry]
+
+
+@pytest.mark.parametrize("previous,action,after", [
+    ("existing-admin-secret", "updated", "已设置（将更新）"), ("", "set", "已设置"),
+])
+@pytest.mark.parametrize("preview", [True, False])
+def test_import_config_summary_redacts_new_and_existing_key(tmp_path, previous, action, after, preview):
+    store = StateStore(tmp_path / "state.json")
+    store.update_config(Sub2APIConfig(api_key=previous))
+    new_key = "incoming-admin-secret"
+    with TestClient(create_app(store)) as client:
+        response = client.post("/api/storage/import", json={
+            "backup": {"api_key": new_key}, "restore_config": True, "preview": preview,
+        })
+    assert response.status_code == 200
+    assert new_key not in response.text
+    if previous:
+        assert previous not in response.text
+    summary = response.json()["config_summary"]
+    assert summary["api_key_action"] == action
+    assert summary["incoming_has_api_key"] and summary["connection_changed"] and summary["changed"]
+    assert summary["changes"] == [{
+        "field": "api_key", "label": "管理员密钥 / Token", "before": "已设置" if previous else "未设置",
+        "after": after, "redacted": True,
+    }]
+    assert store.get_config().api_key == (previous if preview else new_key)
+
+
+def test_restore_config_without_importing_accounts(tmp_path):
+    store, entry, runner = configured_runner(tmp_path)
+    backup = {
+        "version": 1, "scope": "all",
+        "config": {
+            **CONFIG.model_dump(), "auto_fill_credentials": not CONFIG.auto_fill_credentials,
+            "default_priority": CONFIG.default_priority + 1, "default_concurrency": CONFIG.default_concurrency + 1,
+        },
+        "accounts": [{**entry.model_dump(), "password": "replacement"}, {"target_account_id": 0}],
+    }
+    with TestClient(create_app(store, runner)) as client:
+        response = client.post("/api/storage/import", json={
+            "backup": backup, "restore_config": True, "import_accounts": False, "preview": False,
+            "strategy": "overwrite",
+        })
+    assert response.status_code == 200
+    report = response.json()
+    assert report["scope"] == "all" and report["has_accounts"] and report["incoming_account_count"] == 2
+    assert report["will_restore_config"] and not report["will_import_accounts"]
+    assert report["added"] == report["overwritten"] == report["skipped"] == 0
+    summary = report["config_summary"]
+    assert summary["changed"] and not summary["connection_changed"] and summary["api_key_action"] == "unchanged"
+    assert [change["field"] for change in summary["changes"]] == [
+        "default_concurrency", "default_priority", "auto_fill_credentials",
+    ]
+    assert store.get_config().model_dump() == backup["config"]
+    assert store.list_accounts() == [entry]
+
+
+@pytest.mark.parametrize("protection", ["pending_save", "reconcile_required"])
+def test_import_overwrite_protects_unresolved_accounts(tmp_path, protection):
+    store, entry, runner = configured_runner(tmp_path)
+    result = RunResult(status="reconcile_required", message="write requires verification")
+    if protection == "pending_save":
+        runner._pending_saves[entry.id] = result, "save failed"
+    else:
+        store.record_run_result(entry.id, status=result.status, message=result.message, result=result)
+    before = store.list_accounts()
+    with TestClient(create_app(store, runner)) as client:
+        response = client.post("/api/storage/import", json={
+            "backup": {"config": {}, "accounts": [{**entry.model_dump(), "password": "replacement"}]},
+            "strategy": "overwrite", "preview": False,
+        })
+    assert response.status_code == 200
+    report = response.json()
+    assert report["blocked"] == report["duplicates"] == [entry.email]
+    assert report["skipped"] == 1 and report["overwritten"] == 0
+    assert store.list_accounts() == before
+
+
+def test_import_legacy_state_and_empty_account_list(tmp_path):
+    store = StateStore(tmp_path / "state.json")
+    entry = {"id": "legacy", "email": " legacy@example.com ", "password": " raw password "}
+    backup = {"config": {"default_proxy_id": 0, "auth_mode": "bearer"}, "accounts": [entry]}
+    with TestClient(create_app(store)) as client:
+        response = client.post("/api/storage/import", json={"backup": {**backup, "accounts": []}})
+        assert response.status_code == 200
+        report = response.json()
+        assert report["scope"] == "all" and report["has_accounts"] and report["will_import_accounts"]
+        assert report["incoming_account_count"] == 0 and not report["will_restore_config"]
+        assert not report["config_summary"]["will_restore"] and report["config_summary"]["connection_changed"]
+
+        response = client.post("/api/storage/import", json={"backup": backup, "restore_config": True, "preview": False})
+        assert response.status_code == 200 and response.json()["added"] == 1
+    assert store.get_config().default_proxy_id is None and store.get_config().auth_mode == "bearer"
+    imported = store.get_account("legacy")
+    assert imported.email == entry["email"].strip() and imported.password == entry["password"]
+
+
+@pytest.mark.parametrize("backup,detail", [
+    ({}, "备份文件格式无效"),
+    ({"base_url": BASE, "unknown": 1}, "备份文件格式无效"),
+    ({"accounts": []}, "备份文件格式无效"),
+    ({"config": []}, "备份文件格式无效"),
+    ({"config": {}, "accounts": {}}, "备份文件格式无效"),
+    ({"scope": "config", "config": {}, "accounts": []}, "纯配置备份不应包含账号列表"),
+    ({"scope": "all", "config": {}}, "完整备份缺少账号列表"),
+    ({"scope": "all", "config": {}, "accounts": None}, "完整备份缺少账号列表"),
+    ({"scope": "unknown", "config": {}}, "不支持此备份范围"),
+    ({"version": 2, "config": {}}, "不支持此备份版本"),
+    ({"version": True, "config": {}}, "不支持此备份版本"),
+])
+def test_import_rejects_invalid_backup_format(tmp_path, backup, detail):
+    with TestClient(create_app(StateStore(tmp_path / "state.json"))) as client:
+        response = client.post("/api/storage/import", json={"backup": backup, "restore_config": True})
+    assert response.status_code == 400
+    assert detail in response.json()["detail"]
+
+
+@pytest.mark.parametrize("backup,options", [
+    ({"config": {}, "accounts": []}, {"import_accounts": False}),
+    ({"config": {}, "accounts": None}, {}),
+])
+def test_import_requires_selecting_available_content(tmp_path, backup, options):
+    with TestClient(create_app(StateStore(tmp_path / "state.json"))) as client:
+        response = client.post("/api/storage/import", json={"backup": backup, **options})
+    assert response.status_code == 400
+    assert "请至少选择一项要导入的内容" in response.json()["detail"]
+
+
+@pytest.mark.parametrize("group_id", [0, -1, True])
+def test_config_and_import_reject_invalid_default_group_ids(tmp_path, group_id):
+    with TestClient(create_app(StateStore(tmp_path / "state.json"))) as client:
+        config = {"default_group_ids": [group_id]}
+        assert client.put("/api/config", json=config).status_code == 422
+        response = client.post("/api/storage/import", json={"backup": config, "restore_config": True})
+        assert response.status_code == 400
+
+
+def test_config_and_import_deduplicate_default_groups_in_order(tmp_path):
+    store = StateStore(tmp_path / "state.json")
+    config = {"default_group_ids": [2, 1, 2]}
+    with TestClient(create_app(store)) as client:
+        imported = client.post("/api/storage/import", json={"backup": config, "restore_config": True, "preview": False})
+        assert imported.status_code == 200
+        assert imported.json()["config_summary"]["changes"] == [
+            {"field": "default_group_ids", "label": "默认分组 ID", "before": [], "after": [2, 1]},
+        ]
+        assert store.get_config().default_group_ids == [2, 1]
+        updated = client.put("/api/config", json=config)
+        assert updated.status_code == 200 and updated.json()["config"]["default_group_ids"] == [2, 1]
+
+
+@pytest.mark.parametrize("field", ["default_proxy_id", "default_concurrency", "default_priority"])
+def test_import_rejects_boolean_config_numbers(tmp_path, field):
+    with TestClient(create_app(StateStore(tmp_path / "state.json"))) as client:
+        response = client.post("/api/storage/import", json={"backup": {field: False}, "restore_config": True})
+    assert response.status_code == 400
+
+
+@pytest.mark.parametrize("fields", [
+    {"target_account_id": 0}, {"sub2api_proxy_id": -1}, {"group_ids": [0]},
+    {"concurrency": 1001}, {"priority": -1}, {"concurrency": True}, {"group_ids": [True]},
+    {"sub2api_proxy_id": "1"}, {"group_ids": None}, {"priority": 10001},
+])
+def test_import_rejects_invalid_account_numbers(tmp_path, fields):
+    store, entry, runner = configured_runner(tmp_path)
+    invalid = {**entry.model_dump(), "email": "incoming@example.com", **fields}
+    with TestClient(create_app(store, runner)) as client:
+        response = client.post("/api/storage/import", json={
+            "backup": {"config": {}, "accounts": [invalid]}, "preview": False,
+        })
+    assert response.status_code == 400
+    assert response.json()["detail"] == "备份包含无效的配置、账号字段或 2FA 密钥。"
+    assert store.list_accounts() == [entry]
+
+
+def test_legacy_storage_reads_account_fields_that_import_rejects(tmp_path):
+    path = tmp_path / "state.json"
+    path.write_text(json.dumps({
+        "config": {}, "accounts": [{"id": "old", "email": EMAIL, "password": "pw", "target_account_id": 0}],
+    }), encoding="utf-8")
+    store = StateStore(path)
+    assert not store.get_storage_status()["load_error"]
+    assert store.get_account("old").target_account_id == 0
+
+
+def test_import_conflicts_when_job_is_running(tmp_path):
+    store, _, runner = configured_runner(tmp_path)
+    runner._state.running = True
+    with TestClient(create_app(store, runner)) as client:
+        response = client.post("/api/storage/import", json={"backup": {"config": {}, "accounts": []}})
+    assert response.status_code == 409
+    assert "请等待当前登录批次结束" in response.json()["detail"]
+
+
+def test_backup_endpoints_conflict_when_storage_is_corrupt(tmp_path):
+    path = tmp_path / "state.json"
+    path.write_text("invalid JSON", encoding="utf-8")
+    store = StateStore(path)
+    assert store.get_storage_status()["load_error"]
+    with TestClient(create_app(store)) as client:
+        assert client.get("/api/storage/export").status_code == 409
+        assert client.post("/api/storage/import", json={"backup": {"config": {}, "accounts": []}}).status_code == 409
+    assert path.read_text(encoding="utf-8") == "invalid JSON"
 
 
 def test_wait_extension_and_incremental_events(tmp_path):

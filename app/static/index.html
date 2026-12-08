@@ -46,23 +46,75 @@
       </div>
     </section>
 
-    <details class="card local-backup">
-      <summary class="card-summary">本地备份</summary>
-      <div class="card-body">
-        <p class="muted">备份包含账号密码、2FA 密钥和连接配置。</p>
-        <div class="actions-row">
-          <a class="btn btn-secondary btn-sm" id="backup-export" href="/api/storage/export" download>导出备份</a>
-          <input type="file" id="backup-file" accept=".json,application/json" aria-label="备份文件" />
-          <select id="backup-strategy" aria-label="重复邮箱策略">
-            <option value="skip">跳过重复邮箱</option>
-            <option value="overwrite">覆盖首个同邮箱条目</option>
-            <option value="keep_both">保留两份</option>
-          </select>
-          <label><input type="checkbox" id="backup-config" /> 恢复连接配置</label>
-          <button type="button" class="btn btn-secondary btn-sm" id="backup-preview">预览导入</button>
-          <button type="button" class="btn btn-primary btn-sm hidden" id="backup-import">导入备份</button>
+    <details class="card local-backup" id="backup-details">
+      <summary class="card-summary">
+        <div class="summary-left">
+          <svg class="chevron-icon" viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M6 8l4 4 4-4"/>
+          </svg>
+          <span class="card-title">本地配置与备份</span>
+          <span class="summary-preview">仅配置 / 完整备份</span>
         </div>
-        <div id="backup-msg" role="status"></div>
+        <span class="hint-text">导出为本地 JSON，请妥善保管敏感凭据</span>
+      </summary>
+      <div class="card-body">
+        <div class="backup-grid">
+          <div class="backup-pane">
+            <div class="section-caption">导出 JSON</div>
+            <label class="field">
+              <span>导出范围</span>
+              <select id="backup-export-scope" aria-label="导出范围">
+                <option value="config" selected>仅连接与默认配置</option>
+                <option value="all">完整备份（配置 + 账号）</option>
+              </select>
+            </label>
+            <label class="backup-check mt-10">
+              <input type="checkbox" class="styled-cb" id="backup-export-include-secrets" />
+              <span>包含管理员密钥 / Token（明文）</span>
+            </label>
+            <p class="hint-text backup-hint mt-8" id="backup-export-hint">仅导出中转站地址、鉴权方式与默认策略，管理员密钥 / Token 将置空脱敏，不含账号密码与 2FA。</p>
+            <p class="inline-msg warn hidden backup-hint mt-6" id="backup-unsaved-hint">当前配置表单有未保存修改，导出将使用最近一次已保存的本地配置。</p>
+            <div class="actions-row mt-12">
+              <a class="btn btn-secondary btn-sm" id="backup-export" href="/api/storage/export?scope=config&include_secrets=false" download>导出配置 JSON（脱敏）</a>
+            </div>
+          </div>
+
+          <div class="backup-pane">
+            <div class="section-caption">导入 JSON</div>
+            <div class="backup-file-row">
+              <input type="file" id="backup-file" accept=".json,application/json" aria-label="备份或配置文件" />
+              <span class="pill pill-neutral hidden" id="backup-file-badge"></span>
+            </div>
+            <div class="backup-options mt-10">
+              <label class="backup-check">
+                <input type="checkbox" class="styled-cb" id="backup-config" />
+                <span>恢复连接与默认配置</span>
+              </label>
+              <label class="backup-check backup-check-sub">
+                <input type="checkbox" class="styled-cb" id="backup-keep-api-key" checked />
+                <span>导入文件密钥为空时保留本地现有密钥</span>
+              </label>
+              <label class="backup-check">
+                <input type="checkbox" class="styled-cb" id="backup-import-accounts" checked />
+                <span>导入账号队列</span>
+              </label>
+              <label class="field backup-strategy-field">
+                <span>重复邮箱策略</span>
+                <select id="backup-strategy" aria-label="重复邮箱策略">
+                  <option value="skip">跳过重复邮箱</option>
+                  <option value="overwrite">覆盖首个同邮箱条目</option>
+                  <option value="keep_both">保留两份</option>
+                </select>
+              </label>
+            </div>
+            <div class="actions-row mt-12">
+              <button type="button" class="btn btn-secondary btn-sm" id="backup-preview">预览导入</button>
+              <button type="button" class="btn btn-primary btn-sm hidden" id="backup-import">确认导入</button>
+              <span class="inline-msg" id="backup-msg" role="status"></span>
+            </div>
+            <div class="backup-preview-panel hidden mt-12" id="backup-preview-panel" aria-live="polite"></div>
+          </div>
+        </div>
       </div>
     </details>
 
@@ -198,6 +250,7 @@
             <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2L4 12h6l-1 6 9-10h-6l1-6z"/></svg>
             测试连接并加载分组/代理
           </button>
+          <button type="button" class="btn btn-ghost" id="btn-open-config-backup">导入 / 导出配置</button>
           <span class="inline-msg" id="cfg-msg"></span>
         </div>
         <div class="result-actions" id="connection-results" aria-live="polite"></div>
