@@ -5,7 +5,7 @@
 ## 特性与安全边界
 
 - **纯本地桌面应用、零端口暴露**：前后端通过 Electron 隔离 IPC 通信（`contextIsolation: true`、`nodeIntegration: false`、`sandbox: true`，主进程校验调用来源主框架），不再监听本地 HTTP 端口，也不占用 `localhost:1455` 端口。
-- **凭据不出本机**：配置、账号队列与中断批次状态以原子写方式保存在系统用户数据目录的 `state.json`（附带 `.bak` 备份；POSIX 平台文件权限 `0600`、目录 `0700`），可通过环境变量 `SUB2API_HELPER_DATA_PATH` 覆盖路径，或在应用左下角点击「打开数据目录」快速定位：
+- **凭据不出本机**：配置、账号队列与中断批次状态以原子写方式保存在系统用户数据目录的 `state.json`（附带 `.bak` 备份）。`0600` 文件权限与 `0700` 目录权限仅适用于 macOS / Linux；Windows 不会自动设置等效的 NTFS ACL，多用户机器请自行限制数据目录的访问权限。可通过环境变量 `SUB2API_HELPER_DATA_PATH` 覆盖路径，或在应用左下角点击「打开数据目录」快速定位：
   - macOS：`~/Library/Application Support/sub2api-oauth-helper/state.json`
   - Windows：`%APPDATA%\sub2api-oauth-helper\state.json`
 - **无后台自动扫描**：仅在你点击「测试连接并加载分组/代理」或主动触发登录、核对、同步删除时请求 Sub2API。
