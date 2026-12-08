@@ -77,6 +77,12 @@ def create_app(
 
     application.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
+    def job_snapshot(after_log_id: int | None = None) -> dict[str, Any]:
+        return {
+            "job": runner.get_status(after_log_id),
+            "accounts": [_serialize_account(item) for item in state_store.snapshot_accounts()],
+        }
+
     @application.get("/")
     async def serve_index() -> FileResponse:
         return FileResponse(STATIC_DIR / "index.html")
@@ -267,7 +273,7 @@ def create_app(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return {"job": runner.get_status()}
+        return job_snapshot()
 
     @application.post("/api/jobs/manual-callback")
     async def submit_manual_callback(payload: ManualCallbackRequest) -> dict[str, Any]:
@@ -277,12 +283,12 @@ def create_app(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return {"ok": True, "authorized": accepted, "job": runner.get_status()}
+        return {"ok": True, "authorized": accepted, **job_snapshot()}
 
     @application.post("/api/jobs/cancel")
     async def cancel_job() -> dict[str, Any]:
         await runner.cancel()
-        return {"ok": True, "job": runner.get_status()}
+        return {"ok": True, **job_snapshot()}
 
     @application.post("/api/jobs/{action}")
     async def control_job(action: Literal["skip", "retry-failed", "resume", "extend-wait"]) -> dict[str, Any]:
@@ -297,11 +303,11 @@ def create_app(
             raise HTTPException(409, str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
-        return {"ok": True, "job": runner.get_status()}
+        return {"ok": True, **job_snapshot()}
 
     @application.get("/api/jobs/status")
     async def get_job_status(after_log_id: int | None = None) -> dict[str, Any]:
-        return {"job": runner.get_status(after_log_id)}
+        return job_snapshot(after_log_id)
 
     @application.post("/api/accounts/{entry_id}/result/resolve")
     async def resolve_result(entry_id: str, payload: ResolveResultRequest) -> dict[str, Any]:
@@ -316,7 +322,7 @@ def create_app(
         except Sub2APIError as exc:
             status = exc.status_code if 400 <= exc.status_code < 600 else 502
             raise HTTPException(status_code=status, detail=exc.message) from exc
-        return {"result": result, "job": runner.get_status()}
+        return {"result": result, **job_snapshot()}
 
     @application.post("/api/accounts/{entry_id}/result/{action}")
     async def handle_result(entry_id: str, action: Literal["retry-save", "reconcile", "retry-scheduling"]) -> dict[str, Any]:
@@ -334,7 +340,7 @@ def create_app(
         except Sub2APIError as exc:
             status = exc.status_code if 400 <= exc.status_code < 600 else 502
             raise HTTPException(status_code=status, detail=exc.message) from exc
-        return {"result": result, "job": runner.get_status()}
+        return {"result": result, **job_snapshot()}
 
     return application
 

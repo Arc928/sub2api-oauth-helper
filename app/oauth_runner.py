@@ -339,6 +339,7 @@ class JobState:
     current_entry_id: str = ""
     current_email: str = ""
     current_index: int = 0
+    pending_entry_ids: list[str] = field(default_factory=list)
     total_count: int = 0
     completed_count: int = 0
     failed_count: int = 0
@@ -415,6 +416,7 @@ class OAuthJobManager:
             "current_entry_id": self._state.current_entry_id,
             "current_email": self._state.current_email,
             "current_index": self._state.current_index,
+            "pending_entry_ids": list(self._state.pending_entry_ids),
             "total_count": self._state.total_count,
             "completed_count": self._state.completed_count,
             "failed_count": self._state.failed_count,
@@ -494,6 +496,10 @@ class OAuthJobManager:
         self._state = JobState(
             running=True,
             step="launching",
+            current_entry_id=entries[0].id,
+            current_email=entries[0].email,
+            current_index=1,
+            pending_entry_ids=[entry.id for entry in entries[1:]],
             total_count=len(entries),
             run_id=batch.run_id,
             items=batch.items,
@@ -683,6 +689,8 @@ class OAuthJobManager:
                 self._state.current_index = idx
                 self._state.current_entry_id = entry.id
                 self._state.current_email = entry.email
+                self._state.pending_entry_ids = [pending.id for pending in entries[idx:]]
+                self._state.step = "launching"
                 self._state.waiting_reason = ""
                 self._state.login_stage = ""
 
@@ -721,6 +729,7 @@ class OAuthJobManager:
             self._current_entry = None
             self._state.waiting_reason = ""
             self._state.login_stage = ""
+            self._state.pending_entry_ids = []
             self._deadline = None
             self._summarize_batch()
             try:

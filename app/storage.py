@@ -260,6 +260,10 @@ class StateStore:
         with self._lock:
             return [item.model_copy(deep=True) for item in self._accounts]
 
+    def snapshot_accounts(self) -> list[AccountEntry]:
+        """Return deep copies of the latest committed accounts without blocking on disk writes."""
+        return [item.model_copy(deep=True) for item in self._accounts]
+
     def get_account(self, entry_id: str) -> Optional[AccountEntry]:
         with self._lock:
             for item in self._accounts:
