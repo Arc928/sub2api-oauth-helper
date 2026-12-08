@@ -18,6 +18,7 @@ _TRANSIENT_ANY_ERRORS = (
     httpx.WriteError,
     httpx.RemoteProtocolError,
 )
+OAUTH_OPERATION_KEY = "oauth_helper_operation_id"
 
 
 def _format_httpx_error(exc: httpx.HTTPError) -> str:
@@ -39,6 +40,10 @@ class Sub2APIError(Exception):
         self.status_code = status_code
 
 
+class UncertainRemoteResult(Sub2APIError):
+    """The remote operation may have taken effect before its reply was lost."""
+
+
 class Sub2APIClient:
     """Async Admin API client matching Wei-Shaw/sub2api v0.2.26+ endpoints."""
 
@@ -54,6 +59,13 @@ class Sub2APIClient:
         cleaned = base_url.strip().rstrip("/")
         if not cleaned:
             raise Sub2APIError("Sub2API 地址不能为空")
+        try:
+            parsed = urlparse(cleaned)
+            valid_address = parsed.scheme in ("http", "https") and parsed.hostname and parsed.port != 0
+        except ValueError:
+            valid_address = False
+        if not valid_address:
+            raise Sub2APIError("Sub2API 地址无效，请填写完整的 HTTP 或 HTTPS 地址。")
         if not api_key.strip():
             raise Sub2APIError("Sub2API 管理员密钥 / Token 不能为空")
 
@@ -141,10 +153,8 @@ class Sub2APIClient:
         json_body: Optional[dict[str, Any]] = None,
         retry_on_read: bool = True,
     ) -> Any:
-        retryable = _TRANSIENT_ANY_ERRORS if retry_on_read else _TRANSIENT_CONNECT_ERRORS
-        last_exc: Optional[httpx.HTTPError] = None
-
-        for attempt in range(1, self.max_retries + 1):
+        attempts = self.max_retries if retry_on_read else 1
+        for attempt in range(1, attempts + 1):
             try:
                 if self._shared_client is not None:
                     resp = await self._shared_client.request(
@@ -156,58 +166,50 @@ class Sub2APIClient:
                             method, path, params=params, json=json_body
                         )
                 return self._unwrap(resp)
-            except retryable as exc:
-                last_exc = exc
-                if attempt < self.max_retries:
-                    # Drop possibly broken pooled connection before retrying
-                    if self._shared_client is not None:
-                        await self.aclose()
-                        self._shared_client = self._build_client()
+            except Sub2APIError as exc:
+                if not retry_on_read and (exc.status_code >= 500 or exc.status_code == 408):
+                    raise UncertainRemoteResult(exc.message, exc.status_code) from exc
+                raise
+            except httpx.HTTPError as exc:
+                if attempt < attempts and isinstance(exc, _TRANSIENT_ANY_ERRORS):
                     await asyncio.sleep(0.6 * attempt)
                     continue
-                raise Sub2APIError(_format_httpx_error(exc)) from exc
-            except httpx.HTTPError as exc:
+                if not retry_on_read and not isinstance(
+                    exc, (*_TRANSIENT_CONNECT_ERRORS, httpx.PoolTimeout, httpx.UnsupportedProtocol,
+                          httpx.LocalProtocolError, httpx.ProxyError)
+                ):
+                    raise UncertainRemoteResult(_format_httpx_error(exc)) from exc
                 raise Sub2APIError(_format_httpx_error(exc)) from exc
 
-        raise Sub2APIError(_format_httpx_error(last_exc))  # pragma: no cover
+        raise AssertionError("至少必须执行一次请求")
 
-    @staticmethod
-    def _extract_items(data: Any) -> list[dict[str, Any]]:
-        if isinstance(data, list):
-            return [item for item in data if isinstance(item, dict)]
-        if isinstance(data, dict):
-            items = data.get("items")
-            if isinstance(items, list):
-                return [item for item in items if isinstance(item, dict)]
-        return []
+    async def _list_resource(self, resource: str) -> list[dict[str, Any]]:
+        path = f"/api/v1/admin/{resource}"
+        try:
+            data = await self._request("GET", f"{path}/all")
+        except Sub2APIError as exc:
+            if exc.status_code not in (404, 405):
+                raise
+        else:
+            if data is None:
+                return []
+            if isinstance(data, dict) and "items" in data and data["items"] is None and data.get("total") == 0:
+                return []
+            if isinstance(data, list) and all(isinstance(item, dict) for item in data):
+                return data
+            if isinstance(data, dict) and isinstance(data.get("items"), list):
+                items = data["items"]
+                if all(isinstance(item, dict) for item in items) and data.get("total", len(items)) == len(items):
+                    return items
+            else:
+                raise Sub2APIError(f"{resource} 返回了无法识别的列表。")
+        return await self._list_pages(path, {"page_size": 200}, resource)
 
     async def list_groups(self) -> list[dict[str, Any]]:
-        try:
-            data = await self._request("GET", "/api/v1/admin/groups/all")
-            return self._extract_items(data)
-        except Sub2APIError as exc:
-            if exc.status_code not in (404, 405):
-                raise
-        data = await self._request(
-            "GET",
-            "/api/v1/admin/groups",
-            params={"page": 1, "page_size": 200},
-        )
-        return self._extract_items(data)
+        return await self._list_resource("groups")
 
     async def list_proxies(self) -> list[dict[str, Any]]:
-        try:
-            data = await self._request("GET", "/api/v1/admin/proxies/all")
-            return self._extract_items(data)
-        except Sub2APIError as exc:
-            if exc.status_code not in (404, 405):
-                raise
-        data = await self._request(
-            "GET",
-            "/api/v1/admin/proxies",
-            params={"page": 1, "page_size": 200},
-        )
-        return self._extract_items(data)
+        return await self._list_resource("proxies")
 
     async def list_openai_accounts(
         self,
@@ -217,56 +219,100 @@ class Sub2APIClient:
         params: dict[str, Any] = {
             "platform": "openai",
             "type": "oauth",
-            "page": 1,
             "page_size": page_size,
             "lite": "true",
         }
         if search.strip():
             params["search"] = search.strip()
-        data = await self._request("GET", "/api/v1/admin/accounts", params=params)
-        return self._extract_items(data)
+        return await self._list_pages("/api/v1/admin/accounts", params, "账号")
+
+    async def _list_pages(self, path: str, params: dict[str, Any], resource: str) -> list[dict[str, Any]]:
+        page_size = params["page_size"]
+        accounts: dict[int, dict[str, Any]] = {}
+        expected_total = None
+        expected_pages = None
+        expected_page_size = None
+        for page in range(1, 10001):
+            try:
+                data = await self._request("GET", path, params={**params, "page": page})
+            except Sub2APIError as exc:
+                raise Sub2APIError(f"{resource}扫描未完成（第 {page} 页）：{exc.message}", exc.status_code) from exc
+            items = data.get("items") if isinstance(data, dict) else data
+            error = f"{resource}扫描未完成（第 {page} 页的分页数据异常），请重新查询。"
+            meta = data if isinstance(data, dict) else {}
+            reported_page = meta.get("page", page)
+            total = meta.get("total", expected_total)
+            pages = meta.get("pages", expected_pages)
+            actual_size = meta.get("page_size", expected_page_size or page_size)
+            if (
+                page == 1 and reported_page == 1 and type(total) is int and total == 0
+                and (items is None or items == []) and pages in (None, 0, 1)
+            ):
+                return []
+            if (
+                not isinstance(items, list)
+                or reported_page != page
+                or type(actual_size) is not int or actual_size < 1
+                or len(items) > actual_size
+                or (total is not None and (type(total) is not int or total < 0))
+                or (pages is not None and (type(pages) is not int or pages < page))
+                or (expected_total is not None and total != expected_total)
+                or (expected_pages is not None and pages != expected_pages)
+                or (expected_page_size is not None and actual_size != expected_page_size)
+            ):
+                raise Sub2APIError(error)
+            expected_total, expected_pages, expected_page_size = total, pages, actual_size
+            for item in items:
+                account_id = item.get("id") if isinstance(item, dict) else None
+                if type(account_id) is not int or account_id < 1 or account_id in accounts:
+                    raise Sub2APIError(error)
+                accounts[account_id] = item
+            if total is not None:
+                if len(accounts) > total or (len(accounts) < total and (not items or pages == page)):
+                    raise Sub2APIError(error)
+                if len(accounts) == total:
+                    if pages is not None and pages != page:
+                        raise Sub2APIError(error)
+                    return list(accounts.values())
+            elif pages is not None:
+                if page == pages:
+                    return list(accounts.values())
+                if not items:
+                    raise Sub2APIError(error)
+            elif len(items) < actual_size:
+                return list(accounts.values())
+        raise Sub2APIError(f"{resource}扫描未完成（超过分页上限），请检查 Sub2API 分页。")
 
     @staticmethod
-    def _match_account_email(account: dict[str, Any], target_email: str) -> bool:
-        target = target_email.strip().lower()
-        if not target:
-            return False
-        candidates: list[str] = []
-        for field in ("email", "name"):
-            val = account.get(field)
-            if isinstance(val, str):
-                candidates.append(val)
-        extra = account.get("extra")
-        if isinstance(extra, dict):
-            val = extra.get("email")
-            if isinstance(val, str):
-                candidates.append(val)
-        creds = account.get("credentials")
-        if isinstance(creds, dict):
-            val = creds.get("email")
-            if isinstance(val, str):
-                candidates.append(val)
-        return any(c.strip().lower() == target for c in candidates)
+    def account_emails(account: dict[str, Any]) -> set[str]:
+        records = (account, account.get("extra"), account.get("credentials"))
+        emails = (record.get("email") for record in records if isinstance(record, dict))
+        return {email.strip().casefold() for email in emails if isinstance(email, str) and email.strip()}
 
     async def find_openai_account_by_email(self, email: str) -> Optional[dict[str, Any]]:
-        target = email.strip()
+        return self.match_account_email(await self.list_openai_accounts(page_size=200), email)
+
+    @classmethod
+    def match_account_email(cls, accounts: list[dict[str, Any]], email: str) -> Optional[dict[str, Any]]:
+        target = email.strip().casefold()
         if not target:
             return None
+        matches = [account for account in accounts if target in cls.account_emails(account)]
+        if len(matches) > 1:
+            candidates = "、".join(f"#{item['id']} {item.get('name') or '未命名'}" for item in matches)
+            raise Sub2APIError(f"邮箱 {email} 匹配多个 OpenAI OAuth 账号：{candidates}。请指定目标账号 ID。", 409)
+        return matches[0] if matches else None
 
-        # Fetch lightweight OpenAI OAuth list in one call first (Sub2API's `search`
-        # matches account display `name` like "plus", not `extra.email`).
-        first_page = await self.list_openai_accounts(search="", page_size=200)
-        for item in first_page:
-            if self._match_account_email(item, target):
-                return item
-
-        # Only do a secondary search call if the first page was saturated (200+ accounts).
-        if len(first_page) >= 200:
-            searched = await self.list_openai_accounts(search=target, page_size=50)
-            for item in searched:
-                if self._match_account_email(item, target):
-                    return item
-        return None
+    async def get_openai_account(self, account_id: int) -> dict[str, Any]:
+        data = await self._request("GET", f"/api/v1/admin/accounts/{account_id}")
+        if (
+            not isinstance(data, dict)
+            or data.get("id") != account_id
+            or data.get("platform") != "openai"
+            or data.get("type") != "oauth"
+        ):
+            raise Sub2APIError(f"目标 #{account_id} 的 ID、平台或类型不符，需要 OpenAI OAuth 账号。")
+        return data
 
     async def generate_openai_auth_url(
         self,
@@ -322,8 +368,8 @@ class Sub2APIClient:
             json_body=payload,
             retry_on_read=False,
         )
-        if not isinstance(data, dict):
-            raise Sub2APIError("Sub2API exchange-code 返回格式无效")
+        if not isinstance(data, dict) or not data.get("access_token"):
+            raise UncertainRemoteResult("Sub2API 兑换回执无效，无法确认授权码是否已被使用。")
         return data
 
     @staticmethod
@@ -379,9 +425,12 @@ class Sub2APIClient:
         token_info: dict[str, Any],
         *,
         enable_schedulable: bool = True,
+        operation_id: str = "",
     ) -> dict[str, Any]:
         creds = self.build_credentials(token_info)
-        extra = self.build_extra_info(token_info)
+        extra = self.build_extra_info(token_info) or {}
+        if operation_id:
+            extra[OAUTH_OPERATION_KEY] = operation_id
         payload: dict[str, Any] = {
             "type": "oauth",
             "credentials": creds,
@@ -393,22 +442,63 @@ class Sub2APIClient:
             "POST",
             f"/api/v1/admin/accounts/{account_id}/apply-oauth-credentials",
             json_body=payload,
+            retry_on_read=False,
         )
+        if operation_id and (not isinstance(updated, dict) or updated.get("id") != account_id):
+            raise UncertainRemoteResult("Sub2API 更新回执缺少预期账号 ID。")
         result = updated if isinstance(updated, dict) else {"id": account_id}
 
         if enable_schedulable:
             try:
-                sched_res = await self._request(
-                    "POST",
-                    f"/api/v1/admin/accounts/{account_id}/schedulable",
-                    json_body={"schedulable": True},
-                )
+                sched_res = await self.enable_account_scheduling(account_id)
                 if isinstance(sched_res, dict):
                     result = sched_res
             except Sub2APIError as exc:
                 result["_schedulable_warning"] = exc.message
 
         return result
+
+    async def enable_account_scheduling(self, account_id: int) -> dict[str, Any]:
+        data = await self._request(
+            "POST",
+            f"/api/v1/admin/accounts/{account_id}/schedulable",
+            json_body={"schedulable": True},
+            retry_on_read=False,
+        )
+        if not isinstance(data, dict) or data.get("id") != account_id or data.get("schedulable") is not True:
+            raise Sub2APIError("Sub2API 尚未确认开启调度。")
+        return data
+
+    async def create_openai_account(
+        self,
+        token_info: dict[str, Any],
+        *,
+        operation_id: str,
+        name: str,
+        proxy_id: int | None,
+        concurrency: int,
+        priority: int,
+        group_ids: list[int],
+    ) -> int:
+        extra = self.build_extra_info(token_info) or {}
+        extra[OAUTH_OPERATION_KEY] = operation_id
+        payload = {
+            "name": name,
+            "platform": "openai",
+            "type": "oauth",
+            "credentials": self.build_credentials(token_info),
+            "extra": extra,
+            "concurrency": concurrency,
+            "priority": priority,
+            "group_ids": group_ids,
+        }
+        if proxy_id is not None:
+            payload["proxy_id"] = proxy_id
+        data = await self._request("POST", "/api/v1/admin/accounts", json_body=payload, retry_on_read=False)
+        account_id = data.get("id") if isinstance(data, dict) else None
+        if type(account_id) is not int or account_id < 1:
+            raise UncertainRemoteResult("Sub2API 创建回执缺少有效账号 ID。")
+        return account_id
 
     async def create_account_from_oauth(
         self,

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
+from functools import partial
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.models import (
@@ -15,17 +17,23 @@ from app.models import (
     AccountEntry,
     AccountUpdateRequest,
     BatchImportRequest,
+    ImportStorageRequest,
     ManualCallbackRequest,
+    RecoverStorageRequest,
+    ResolveResultRequest,
     StartJobRequest,
     Sub2APIConfig,
     TestConnectionRequest,
 )
 from app.oauth_runner import OAuthJobManager
-from app.storage import StateStore
+from app.storage import StateStore, StorageError, StorageLoadError
 from app.sub2api_client import Sub2APIClient, Sub2APIError
-from app.totp_utils import generate_totp, parse_batch_accounts
+from app.totp_utils import generate_totp, parse_batch_accounts, preview_batch_accounts
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+SERVICE = "sub2api-oauth-helper"
+VERSION = "0.1.0"
+CONNECTION_TEST_TIMEOUT = 20
 
 
 def _serialize_account(entry: AccountEntry) -> dict[str, Any]:
@@ -49,9 +57,23 @@ def create_app(
     state_store = store or StateStore()
     runner = job_manager or OAuthJobManager(state_store)
 
-    application = FastAPI(title="Sub2API OpenAI OAuth Helper", version="0.1.0")
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            await runner.shutdown()
+
+    application = FastAPI(title="Sub2API OpenAI OAuth Helper", version=VERSION, lifespan=lifespan)
     application.state.store = state_store
     application.state.job_manager = runner
+
+    @application.exception_handler(StorageError)
+    async def storage_error(_request: Request, exc: StorageError) -> JSONResponse:
+        return JSONResponse(
+            status_code=409 if isinstance(exc, StorageLoadError) else 503,
+            content={"detail": str(exc)},
+        )
 
     application.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
@@ -60,65 +82,114 @@ def create_app(
         return FileResponse(STATIC_DIR / "index.html")
 
     @application.get("/api/health")
-    async def health() -> dict[str, bool]:
-        return {"ok": True}
+    async def health() -> dict[str, Any]:
+        return {"ok": True, "service": SERVICE, "version": VERSION}
 
     @application.get("/api/state")
     async def get_state() -> dict[str, Any]:
-        cfg = state_store.get_config()
-        cfg_data = cfg.model_dump()
-        cfg_data["has_api_key"] = bool(cfg.api_key)
-        accounts = [_serialize_account(item) for item in state_store.list_accounts()]
+        def read_state() -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
+            cfg = state_store.get_config()
+            cfg_data = cfg.model_dump()
+            cfg_data["has_api_key"] = bool(cfg.api_key)
+            accounts = [_serialize_account(item) for item in state_store.list_accounts()]
+            return cfg_data, accounts, state_store.get_storage_status()
+
+        config, accounts, storage = await state_store.run(read_state)
         return {
-            "config": cfg_data,
+            "config": config,
             "accounts": accounts,
             "job": runner.get_status(),
+            "storage": storage,
         }
+
+    @application.post("/api/storage/recover")
+    async def recover_storage(payload: RecoverStorageRequest) -> dict[str, Any]:
+        try:
+            recovered = await runner.recover_storage(payload.action)
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return {"ok": True, **recovered}
+
+    @application.get("/api/storage/export")
+    async def export_storage() -> JSONResponse:
+        backup = await state_store.run(state_store.export_state)
+        return JSONResponse(backup, headers={
+            "Content-Disposition": 'attachment; filename="sub2api-helper-backup.json"',
+            "Cache-Control": "no-store",
+        })
+
+    @application.post("/api/storage/import")
+    async def import_storage(payload: ImportStorageRequest) -> dict[str, Any]:
+        try:
+            async with runner.account_change(""):
+                pending_ids = set(runner.get_status()["pending_saves"])
+                return await state_store.run(
+                    state_store.import_state, payload.backup, payload.strategy, payload.preview,
+                    payload.restore_config, pending_ids,
+                )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
 
     @application.put("/api/config")
     async def update_config(payload: Sub2APIConfig) -> dict[str, Any]:
-        saved = state_store.update_config(payload)
+        saved = await state_store.run(state_store.update_config, payload)
         cfg_data = saved.model_dump()
         cfg_data["has_api_key"] = bool(saved.api_key)
         return {"config": cfg_data}
 
     @application.post("/api/sub2api/test")
-    async def test_sub2api_connection(payload: TestConnectionRequest) -> dict[str, Any]:
-        saved = state_store.get_config()
+    async def test_sub2api_connection(payload: TestConnectionRequest | None = None) -> dict[str, Any]:
+        payload = payload or TestConnectionRequest()
+        saved = await state_store.run(state_store.get_config)
         base_url = (payload.base_url if payload.base_url is not None else saved.base_url).strip()
         auth_mode = payload.auth_mode if payload.auth_mode is not None else saved.auth_mode
         api_key = (payload.api_key if payload.api_key is not None else saved.api_key).strip()
 
-        try:
-            async with Sub2APIClient(base_url=base_url, auth_mode=auth_mode, api_key=api_key) as client:
-                groups, proxies, openai_accounts = await asyncio.gather(
-                    client.list_groups(),
-                    client.list_proxies(),
-                    client.list_openai_accounts(page_size=200),
-                )
-        except Sub2APIError as exc:
-            status = exc.status_code if 400 <= exc.status_code < 600 else 400
-            raise HTTPException(status_code=status, detail=exc.message) from exc
+        deadline = asyncio.get_running_loop().time() + CONNECTION_TEST_TIMEOUT
 
-        return {
-            "ok": True,
-            "groups": groups,
-            "proxies": proxies,
-            "openai_accounts": openai_accounts,
-        }
+        async def fetch(resource: str) -> tuple[str, dict[str, Any]]:
+            try:
+                async with asyncio.timeout_at(deadline):
+                    async with Sub2APIClient(base_url=base_url, auth_mode=auth_mode, api_key=api_key) as client:
+                        loaders = {
+                            "groups": client.list_groups,
+                            "proxies": client.list_proxies,
+                            "openai_accounts": partial(client.list_openai_accounts, page_size=200),
+                        }
+                        items = await loaders[resource]()
+            except TimeoutError:
+                return resource, {"ok": False, "error": "连接测试超时，请单独重试。", "complete": False, "count": 0}
+            except (Sub2APIError, ValueError) as exc:
+                return resource, {"ok": False, "error": str(exc), "complete": False, "count": 0}
+            return resource, {"ok": True, "items": items, "count": len(items), "complete": True}
+
+        results = dict(await asyncio.gather(*(fetch(resource) for resource in dict.fromkeys(payload.resources))))
+        return {"ok": all(item["ok"] for item in results.values()), "resources": results,
+                **{resource: result.get("items", []) for resource, result in results.items()}}
 
     @application.post("/api/accounts")
     async def create_account(payload: AccountCreateRequest) -> dict[str, Any]:
         try:
-            created = state_store.add_account(payload)
+            created = await state_store.run(state_store.add_account, payload)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"account": _serialize_account(created)}
 
+    @application.post("/api/accounts/batch/preview")
+    async def preview_batch(payload: BatchImportRequest) -> dict[str, list]:
+        def preview() -> dict[str, list]:
+            emails = {item.email.casefold() for item in state_store.list_accounts()}
+            result = preview_batch_accounts(payload.text, emails)
+            result["valid"] = [{"line": item["line"], "email": item["email"]} for item in result["valid"]]
+            return result
+        return await state_store.run(preview)
+
     @application.post("/api/accounts/batch")
     async def batch_create_accounts(payload: BatchImportRequest) -> dict[str, Any]:
-        try:
-            parsed = parse_batch_accounts(payload.text)
+        def import_accounts() -> list[AccountEntry]:
+            parsed = preview_batch_accounts(payload.text)["valid"] if payload.valid_only else parse_batch_accounts(payload.text)
             if not parsed:
                 raise ValueError("未解析到有效账号行")
             requests = [
@@ -136,7 +207,10 @@ def create_app(
                 )
                 for item in parsed
             ]
-            created = state_store.add_accounts_batch(requests)
+            return state_store.add_accounts_batch(requests)
+
+        try:
+            created = await state_store.run(import_accounts)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {
@@ -144,25 +218,40 @@ def create_app(
             "accounts": [_serialize_account(item) for item in created],
         }
 
+    @application.get("/api/accounts/{entry_id}")
+    async def get_account(entry_id: str) -> dict[str, Any]:
+        entry = await state_store.run(state_store.get_account, entry_id)
+        if entry is None:
+            raise HTTPException(404, "账号条目不存在")
+        return {"account": _serialize_account(entry)}
+
     @application.put("/api/accounts/{entry_id}")
     async def update_account(entry_id: str, payload: AccountUpdateRequest) -> dict[str, Any]:
         try:
-            updated = state_store.update_account(entry_id, payload)
+            async with runner.account_change(entry_id):
+                updated = await state_store.run(state_store.update_account, entry_id, payload)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         if updated is None:
             raise HTTPException(status_code=404, detail="账号条目不存在")
         return {"account": _serialize_account(updated)}
 
     @application.delete("/api/accounts/{entry_id}")
     async def delete_account(entry_id: str) -> dict[str, bool]:
-        if not state_store.delete_account(entry_id):
+        try:
+            async with runner.account_change(entry_id, deleting=True):
+                deleted = await state_store.run(state_store.delete_account, entry_id)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if not deleted:
             raise HTTPException(status_code=404, detail="账号条目不存在")
         return {"ok": True}
 
     @application.get("/api/accounts/{entry_id}/totp")
     async def get_account_totp(entry_id: str) -> dict[str, Any]:
-        entry = state_store.get_account(entry_id)
+        entry = await state_store.run(state_store.get_account, entry_id)
         if entry is None:
             raise HTTPException(status_code=404, detail="账号条目不存在")
         try:
@@ -183,21 +272,69 @@ def create_app(
     @application.post("/api/jobs/manual-callback")
     async def submit_manual_callback(payload: ManualCallbackRequest) -> dict[str, Any]:
         try:
-            runner.submit_manual_callback(payload.callback_url)
+            accepted = runner.submit_manual_callback(payload.callback_url, payload.run_id, payload.item_id)
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return {"ok": True, "job": runner.get_status()}
+        return {"ok": True, "authorized": accepted, "job": runner.get_status()}
 
     @application.post("/api/jobs/cancel")
     async def cancel_job() -> dict[str, Any]:
         await runner.cancel()
         return {"ok": True, "job": runner.get_status()}
 
+    @application.post("/api/jobs/{action}")
+    async def control_job(action: Literal["skip", "retry-failed", "resume", "extend-wait"]) -> dict[str, Any]:
+        try:
+            if action == "skip":
+                await runner.skip()
+            elif action == "extend-wait":
+                runner.extend_wait()
+            else:
+                await runner.retry_batch(pending_only=action == "resume")
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return {"ok": True, "job": runner.get_status()}
+
     @application.get("/api/jobs/status")
-    async def get_job_status() -> dict[str, Any]:
-        return {"job": runner.get_status()}
+    async def get_job_status(after_log_id: int | None = None) -> dict[str, Any]:
+        return {"job": runner.get_status(after_log_id)}
+
+    @application.post("/api/accounts/{entry_id}/result/resolve")
+    async def resolve_result(entry_id: str, payload: ResolveResultRequest) -> dict[str, Any]:
+        try:
+            result = await runner.resolve_result(entry_id, payload.action, payload.account_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="账号条目不存在") from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Sub2APIError as exc:
+            status = exc.status_code if 400 <= exc.status_code < 600 else 502
+            raise HTTPException(status_code=status, detail=exc.message) from exc
+        return {"result": result, "job": runner.get_status()}
+
+    @application.post("/api/accounts/{entry_id}/result/{action}")
+    async def handle_result(entry_id: str, action: Literal["retry-save", "reconcile", "retry-scheduling"]) -> dict[str, Any]:
+        operation = {
+            "retry-save": runner.retry_result_save,
+            "reconcile": runner.reconcile_result,
+            "retry-scheduling": runner.retry_scheduling,
+        }[action]
+        try:
+            result = await operation(entry_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="账号条目不存在") from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except Sub2APIError as exc:
+            status = exc.status_code if 400 <= exc.status_code < 600 else 502
+            raise HTTPException(status_code=status, detail=exc.message) from exc
+        return {"result": result, "job": runner.get_status()}
 
     return application
 

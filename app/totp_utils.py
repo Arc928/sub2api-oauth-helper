@@ -29,7 +29,12 @@ def normalize_totp_secret(raw: str) -> str:
 
     if text.lower().startswith("otpauth://"):
         parsed = urlparse(text)
-        query = parse_qs(parsed.query)
+        if parsed.netloc.lower() != "totp":
+            raise ValueError("otpauth 仅支持 TOTP，无法使用 HOTP 或其他类型。")
+        query = parse_qs(parsed.query, keep_blank_values=True)
+        for key, expected in (("algorithm", "SHA1"), ("digits", "6"), ("period", "30")):
+            if key in query and [item.upper() for item in query[key]] != [expected]:
+                raise ValueError(f"TOTP {key} 仅支持 {expected}。")
         secret_values = query.get("secret")
         if not secret_values or not secret_values[0].strip():
             raise ValueError("otpauth URI 中缺少 secret 参数")
@@ -70,75 +75,69 @@ def generate_totp(raw: str, at_time: float | None = None) -> dict[str, Any]:
 
 
 def _split_account_line(line: str) -> list[str]:
-    """Split a single account line using the highest-priority matching delimiter."""
-    for delim in _SPLIT_DELIMITERS:
-        if delim in line:
-            return [_strip_invisible(part) for part in line.split(delim)]
-    return [_strip_invisible(part) for part in line.split()]
+    for delimiter in _SPLIT_DELIMITERS:
+        if delimiter in line:
+            return line.split(delimiter)
+    # Whitespace-delimited records cannot represent whitespace inside fields.
+    return line.split()
+
+
+def preview_batch_accounts(text: str, existing_emails: set[str] | None = None) -> dict[str, list]:
+    preview: dict[str, list] = {"valid": [], "errors": [], "skipped": [], "duplicates": []}
+    seen: set[str] = set()
+    existing = existing_emails or set()
+    for line_no, raw in enumerate(text.replace("\r\n", "\n").split("\n"), start=1):
+        stripped = _strip_invisible(raw)
+        if not stripped or stripped.startswith("#"):
+            preview["skipped"].append({"line": line_no, "reason": "注释" if stripped else "空行"})
+            continue
+        parts = _split_account_line(raw)
+        email = _strip_invisible(parts[0]) if parts else ""
+        if not _EMAIL_RE.fullmatch(email):
+            kind = "errors" if "@" in email else "skipped"
+            preview[kind].append({"line": line_no, "reason": "邮箱格式无效" if kind == "errors" else "说明行"})
+            continue
+        try:
+            if len(parts) < 2 or not parts[1]:
+                raise ValueError("缺少密码")
+            secret = normalize_totp_secret(parts[2]) if len(parts) > 2 else ""
+            target_id = None
+            proxy = ""
+            for part in parts[3:]:
+                extra = _strip_invisible(part)
+                if not extra:
+                    continue
+                if extra.isascii() and extra.isdecimal():
+                    if int(extra) < 1 or target_id is not None:
+                        raise ValueError("目标账号 ID 必须为正整数，且每行只能有一个")
+                    target_id = int(extra)
+                elif extra.lower().startswith(_PROXY_PREFIXES):
+                    if proxy:
+                        raise ValueError("每行只能有一个浏览器代理")
+                    proxy = extra
+                else:
+                    raise ValueError("附加字段应为账号 ID 或 HTTP/SOCKS 代理地址")
+        except ValueError as exc:
+            preview["errors"].append({"line": line_no, "email": email, "reason": str(exc)})
+            continue
+        canonical = email.casefold()
+        if canonical in existing or canonical in seen:
+            preview["duplicates"].append({
+                "line": line_no, "email": email, "existing": canonical in existing, "in_batch": canonical in seen,
+            })
+        seen.add(canonical)
+        preview["valid"].append({
+            "line": line_no, "email": email, "password": parts[1], "totp_secret": secret,
+            "target_account_id": target_id, "browser_proxy": proxy,
+        })
+    return preview
 
 
 def parse_batch_accounts(text: str) -> list[dict[str, Any]]:
-    """Parse multiline account text into normalized account creation dicts.
-
-    Supported formats per line:
-      email----password----totp_secret----optional(target_account_id or browser_proxy)
-      Also supports `|`, tab, comma, or whitespace delimiters.
-      Blank lines, `#` comments, and non-account instruction lines (e.g. `=== 使用说明 ===`)
-      are automatically skipped.
-    """
-    results: list[dict[str, Any]] = []
-    for idx, raw_line in enumerate(text.splitlines(), start=1):
-        line = _strip_invisible(raw_line)
-        if not line or line.startswith("#"):
-            continue
-
-        parts = _split_account_line(line)
-        while parts and parts[-1] == "":
-            parts.pop()
-
-        # Skip non-account header / instruction lines (lines whose first column is not an email)
-        if not parts or not _EMAIL_RE.match(parts[0]):
-            continue
-
-        if len(parts) < 2 or not parts[1]:
-            raise ValueError(f"第 {idx} 行（{parts[0]}）缺少密码，格式应为 邮箱----密码----2FA密钥")
-
-        email = parts[0]
-        password = parts[1]
-        totp_raw = parts[2] if len(parts) >= 3 else ""
-        try:
-            totp_secret = normalize_totp_secret(totp_raw) if totp_raw else ""
-        except ValueError as exc:
-            raise ValueError(f"第 {idx} 行（{email}）{exc}") from exc
-
-        target_account_id: int | None = None
-        browser_proxy = ""
-        for extra in parts[3:]:
-            if not extra:
-                continue
-            if extra.isdigit():
-                parsed_id = int(extra)
-                if parsed_id <= 0:
-                    raise ValueError(f"第 {idx} 行目标账号 ID 必须大于 0")
-                target_account_id = parsed_id
-            elif extra.lower().startswith(_PROXY_PREFIXES):
-                browser_proxy = extra
-            else:
-                raise ValueError(
-                    f"第 {idx} 行附加字段无法识别 '{extra}'（应为纯数字账号 ID 或 http/socks5 代理地址）"
-                )
-
-        results.append(
-            {
-                "email": email,
-                "password": password,
-                "totp_secret": totp_secret,
-                "target_account_id": target_account_id,
-                "browser_proxy": browser_proxy,
-            }
-        )
-
-    if not results:
+    preview = preview_batch_accounts(text)
+    if preview["errors"]:
+        error = preview["errors"][0]
+        raise ValueError(f"第 {error['line']} 行 {error['reason']}")
+    if not preview["valid"]:
         raise ValueError("未解析到有效账号行（每行需以邮箱开头，例如 邮箱----密码----2FA密钥）")
-
-    return results
+    return [{key: value for key, value in row.items() if key != "line"} for row in preview["valid"]]

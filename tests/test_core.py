@@ -342,7 +342,9 @@ def test_fastapi_routes(tmp_path: Path) -> None:
     assert res.status_code == 200
     assert "Sub2API OpenAI OAuth" in res.text
 
-    assert client.get("/api/health").json() == {"ok": True}
+    assert client.get("/api/health").json() == {
+        "ok": True, "service": "sub2api-oauth-helper", "version": "0.1.0",
+    }
 
     cfg_res = client.put(
         "/api/config",

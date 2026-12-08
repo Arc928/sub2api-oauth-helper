@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
-from typing import Literal, Optional
+from typing import Annotated, Literal, Optional
 from pydantic import BaseModel, Field, field_validator
+
+PositiveId = Annotated[int, Field(ge=1)]
+Concurrency = Annotated[int, Field(ge=0, le=1000)]
+Priority = Annotated[int, Field(ge=0, le=10000)]
+Nonempty = Annotated[str, Field(min_length=1)]
 
 
 def normalize_base_url(url: str) -> str:
@@ -18,7 +23,7 @@ class Sub2APIConfig(BaseModel):
     auth_mode: Literal["api_key", "bearer"] = "api_key"
     api_key: str = ""
     default_group_ids: list[int] = Field(default_factory=list)
-    default_proxy_id: Optional[int] = None
+    default_proxy_id: Optional[int] = Field(default=None, ge=1)
     default_concurrency: int = Field(default=3, ge=0, le=1000)
     default_priority: int = Field(default=50, ge=0, le=10000)
     enable_schedulable_after_reauth: bool = True
@@ -34,6 +39,36 @@ class Sub2APIConfig(BaseModel):
     @classmethod
     def _strip_text(cls, value: str) -> str:
         return value.strip()
+
+
+class RunResult(BaseModel):
+    status: Literal["success", "error", "cancelled", "reconcile_required", "skipped"]
+    message: str
+    stage: Literal["login", "exchange", "exchanged", "write", "written"] = "login"
+    account_id: Optional[int] = None
+    operation_id: str = ""
+    base_url: str = ""
+    email: str = ""
+    run_id: str = ""
+    scheduling: Literal["not_requested", "pending", "enabled"] = "not_requested"
+
+
+class BatchItem(BaseModel):
+    entry_id: str
+    email: str
+    status: Literal["pending", "running", "success", "error", "cancelled", "reconcile_required", "skipped"] = "pending"
+    message: str = ""
+    account_id: Optional[int] = None
+
+
+class BatchSnapshot(BaseModel):
+    run_id: str
+    base_url: str
+    step: str = "launching"
+    items: list[BatchItem]
+    missing_ids: list[str] = Field(default_factory=list)
+    duplicate_ids: list[str] = Field(default_factory=list)
+    blocked_ids: list[str] = Field(default_factory=list)
 
 
 class AccountEntry(BaseModel):
@@ -55,43 +90,49 @@ class AccountEntry(BaseModel):
     last_message: str = ""
     last_sub2api_account_id: Optional[int] = None
     last_run_at: Optional[str] = None
+    run_result: Optional[RunResult] = None
 
 
 class AccountCreateRequest(BaseModel):
     """Request payload for creating one local account entry."""
 
-    email: str = Field(..., min_length=1)
-    password: str = Field(..., min_length=1)
+    email: Nonempty
+    password: Nonempty
     totp_secret: str = ""
     mode: Literal["smart", "reauth", "create"] = "smart"
-    target_account_id: Optional[int] = Field(default=None, ge=1)
+    target_account_id: Optional[PositiveId] = None
     display_name: str = ""
-    sub2api_proxy_id: Optional[int] = Field(default=None, ge=1)
-    group_ids: list[int] = Field(default_factory=list)
-    concurrency: Optional[int] = Field(default=None, ge=0, le=1000)
-    priority: Optional[int] = Field(default=None, ge=0, le=10000)
+    sub2api_proxy_id: Optional[PositiveId] = None
+    group_ids: list[PositiveId] = Field(default_factory=list)
+    concurrency: Optional[Concurrency] = None
+    priority: Optional[Priority] = None
     browser_proxy: str = ""
 
-    @field_validator("email", "totp_secret", "display_name", "browser_proxy")
+    @field_validator("email", "totp_secret", "display_name", "browser_proxy", mode="before")
     @classmethod
     def _strip_fields(cls, value: str) -> str:
-        return value.strip()
+        return value.strip() if isinstance(value, str) else value
 
 
 class AccountUpdateRequest(BaseModel):
     """Request payload for updating an existing local account entry."""
 
-    email: Optional[str] = None
-    password: Optional[str] = None
+    email: Optional[Nonempty] = None
+    password: Optional[Nonempty] = None
     totp_secret: Optional[str] = None
     mode: Optional[Literal["smart", "reauth", "create"]] = None
-    target_account_id: Optional[int] = None
+    target_account_id: Optional[PositiveId] = None
     display_name: Optional[str] = None
-    sub2api_proxy_id: Optional[int] = None
-    group_ids: Optional[list[int]] = None
-    concurrency: Optional[int] = None
-    priority: Optional[int] = None
+    sub2api_proxy_id: Optional[PositiveId] = None
+    group_ids: Optional[list[PositiveId]] = None
+    concurrency: Optional[Concurrency] = None
+    priority: Optional[Priority] = None
     browser_proxy: Optional[str] = None
+
+    @field_validator("email", "totp_secret", "display_name", "browser_proxy", mode="before")
+    @classmethod
+    def _strip_fields(cls, value: Optional[str]) -> Optional[str]:
+        return value.strip() if isinstance(value, str) else value
 
 
 class BatchImportRequest(BaseModel):
@@ -100,10 +141,11 @@ class BatchImportRequest(BaseModel):
     text: str = Field(..., min_length=1)
     mode: Literal["smart", "reauth", "create"] = "smart"
     sub2api_proxy_id: Optional[int] = Field(default=None, ge=1)
-    group_ids: list[int] = Field(default_factory=list)
+    group_ids: list[PositiveId] = Field(default_factory=list)
     concurrency: Optional[int] = Field(default=None, ge=0, le=1000)
     priority: Optional[int] = Field(default=None, ge=0, le=10000)
     browser_proxy: str = ""
+    valid_only: bool = False
 
 
 class StartJobRequest(BaseModel):
@@ -116,6 +158,27 @@ class ManualCallbackRequest(BaseModel):
     """Request payload for manually submitting an OAuth callback URL."""
 
     callback_url: str = Field(..., min_length=1)
+    run_id: Optional[str] = None
+    item_id: Optional[str] = None
+
+
+class RecoverStorageRequest(BaseModel):
+    action: Literal["restore_backup", "reset"]
+
+
+class ResolveResultRequest(BaseModel):
+    action: Literal["mark_not_written", "confirm_written"]
+    account_id: Optional[int] = Field(default=None, ge=1)
+
+
+class ImportStorageRequest(BaseModel):
+    backup: dict
+    strategy: Literal["skip", "overwrite", "keep_both"] = "skip"
+    preview: bool = True
+    restore_config: bool = False
+
+
+Resource = Literal["groups", "proxies", "openai_accounts"]
 
 
 class TestConnectionRequest(BaseModel):
@@ -124,3 +187,4 @@ class TestConnectionRequest(BaseModel):
     base_url: Optional[str] = None
     auth_mode: Optional[Literal["api_key", "bearer"]] = None
     api_key: Optional[str] = None
+    resources: list[Resource] = Field(default_factory=lambda: ["groups", "proxies", "openai_accounts"], min_length=1)
