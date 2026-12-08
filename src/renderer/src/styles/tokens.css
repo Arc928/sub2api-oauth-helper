@@ -1,0 +1,145 @@
+/* Precision Obsidian Studio & Daylight Workbench Design Tokens */
+
+:root,
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* Core surfaces */
+  --bg-canvas: #0c0d10;
+  --bg-chrome: #101217;
+  --bg-sidebar: #101217;
+  --bg-surface: #14171d;
+  --bg-surface-elevated: #1a1e26;
+  --bg-surface-hover: #202530;
+  --bg-inset: #0e1014;
+  --bg-console: #0b0d11;
+  --bg-backdrop: rgba(6, 7, 10, 0.72);
+
+  /* Hairlines & dividers */
+  --border-subtle: rgba(255, 255, 255, 0.065);
+  --border-default: rgba(255, 255, 255, 0.1);
+  --border-strong: rgba(255, 255, 255, 0.16);
+  --highlight-top: inset 0 1px 0 rgba(255, 255, 255, 0.045);
+
+  /* Typography */
+  --text-primary: #eceef2;
+  --text-secondary: #b4bac7;
+  --text-muted: #7b8394;
+  --text-faint: #596070;
+
+  /* Signature warm copper-amber accent */
+  --accent: #df7d46;
+  --accent-hover: #ea8e58;
+  --accent-deep: #c4622d;
+  --accent-soft: rgba(223, 125, 70, 0.14);
+  --accent-border: rgba(223, 125, 70, 0.34);
+  --accent-text: #f3a172;
+  --accent-on: #120c08;
+
+  /* Semantic palette */
+  --info: #60a5fa;
+  --info-soft: rgba(96, 165, 250, 0.13);
+  --info-border: rgba(96, 165, 250, 0.28);
+
+  --success: #34d399;
+  --success-soft: rgba(52, 211, 153, 0.13);
+  --success-border: rgba(52, 211, 153, 0.28);
+
+  --warning: #fbbf24;
+  --warning-soft: rgba(251, 191, 36, 0.13);
+  --warning-border: rgba(251, 191, 36, 0.3);
+
+  --danger: #f87171;
+  --danger-soft: rgba(248, 113, 113, 0.14);
+  --danger-border: rgba(248, 113, 113, 0.32);
+
+  /* Banned: distinct rose/magenta, unmistakable from error */
+  --banned: #f472b6;
+  --banned-soft: rgba(244, 114, 182, 0.14);
+  --banned-border: rgba(244, 114, 182, 0.32);
+
+  /* Shadows */
+  --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.32);
+  --shadow-md: 0 10px 28px rgba(0, 0, 0, 0.42);
+  --shadow-modal: 0 22px 60px rgba(0, 0, 0, 0.65);
+
+  /* Scrollbar */
+  --scroll-thumb: rgba(255, 255, 255, 0.14);
+  --scroll-thumb-hover: rgba(255, 255, 255, 0.24);
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+
+  --bg-canvas: #f4f5f7;
+  --bg-chrome: #ebedf0;
+  --bg-sidebar: #eef0f3;
+  --bg-surface: #ffffff;
+  --bg-surface-elevated: #f8f9fb;
+  --bg-surface-hover: #f0f2f6;
+  --bg-inset: #f3f4f7;
+  --bg-console: #fafbfc;
+  --bg-backdrop: rgba(15, 19, 28, 0.45);
+
+  --border-subtle: rgba(15, 23, 42, 0.07);
+  --border-default: rgba(15, 23, 42, 0.11);
+  --border-strong: rgba(15, 23, 42, 0.19);
+  --highlight-top: inset 0 1px 0 rgba(255, 255, 255, 0.8);
+
+  --text-primary: #14171f;
+  --text-secondary: #414959;
+  --text-muted: #667085;
+  --text-faint: #98a2b3;
+
+  --accent: #c95d28;
+  --accent-hover: #b8501e;
+  --accent-deep: #9e4216;
+  --accent-soft: rgba(201, 93, 40, 0.11);
+  --accent-border: rgba(201, 93, 40, 0.32);
+  --accent-text: #a8481b;
+  --accent-on: #ffffff;
+
+  --info: #2563eb;
+  --info-soft: rgba(37, 99, 235, 0.1);
+  --info-border: rgba(37, 99, 235, 0.25);
+
+  --success: #059669;
+  --success-soft: rgba(5, 150, 105, 0.11);
+  --success-border: rgba(5, 150, 105, 0.26);
+
+  --warning: #b45309;
+  --warning-soft: rgba(217, 119, 6, 0.12);
+  --warning-border: rgba(217, 119, 6, 0.3);
+
+  --danger: #dc2626;
+  --danger-soft: rgba(220, 38, 38, 0.1);
+  --danger-border: rgba(220, 38, 38, 0.26);
+
+  --banned: #be185d;
+  --banned-soft: rgba(190, 24, 93, 0.1);
+  --banned-border: rgba(190, 24, 93, 0.28);
+
+  --shadow-sm: 0 1px 3px rgba(15, 23, 42, 0.08);
+  --shadow-md: 0 8px 24px rgba(15, 23, 42, 0.1);
+  --shadow-modal: 0 20px 52px rgba(15, 23, 42, 0.22);
+
+  --scroll-thumb: rgba(15, 23, 42, 0.16);
+  --scroll-thumb-hover: rgba(15, 23, 42, 0.28);
+}
+
+:root {
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", "Microsoft YaHei", sans-serif;
+  --font-mono: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  --titlebar-h: 46px;
+  --sidebar-w: 212px;
+  --console-w: 416px;
+
+  --radius-xs: 5px;
+  --radius-sm: 7px;
+  --radius-md: 10px;
+  --radius-lg: 13px;
+
+  --ease-fast: 140ms cubic-bezier(0.2, 0, 0, 1);
+  --ease-std: 200ms cubic-bezier(0.2, 0, 0, 1);
+}
