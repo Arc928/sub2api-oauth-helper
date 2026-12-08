@@ -30,6 +30,7 @@ class Sub2APIConfig(BaseModel):
     enable_schedulable_after_reauth: bool = True
     auto_fill_credentials: bool = True
     auto_confirm_workspace_consent: bool = True
+    headless_login: bool = True
     local_browser_proxy: str = ""
 
     @field_validator("base_url")

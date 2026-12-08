@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from functools import partial
 from math import ceil
 import re
+import sys
 from time import monotonic
-from typing import Any, AsyncIterator, Coroutine, Optional, TypeVar
+from typing import Any, AsyncIterator, Awaitable, Callable, Coroutine, Optional, TypeVar
 from urllib.parse import parse_qs, urlparse
 from uuid import uuid4
 
@@ -32,6 +33,15 @@ class LoginCancelled(Exception):
 
 class LoginSkipped(LoginCancelled):
     """The user skipped the current account."""
+
+
+@dataclass
+class _WindowHandle:
+    browser_pid: int | None = None
+    hidden_via_macos: bool = False
+    minimized_via_cdp: bool = False
+    window_id: int | None = None
+    cdp_session: Any = None
 
 
 class AccountBanned(Exception):
@@ -199,14 +209,33 @@ _CHALLENGE_IFRAME_MARKERS = (
 
 _CHALLENGE_TEXT_MARKERS = (
     "verify you are human",
+    "verify that you are human",
+    "performing security verification",
     "checking your browser",
     "just a moment",
     "human verification",
     "complete the security check",
     "请完成人机验证",
     "确认您是真人",
+    "正在验证您是否是真人",
+    "验证您是真人",
+    "确认您不是机器人",
     "正在检查您的浏览器",
 )
+
+_CHALLENGE_TITLE_MARKERS = ("just a moment", "attention required! | cloudflare", "checking your browser")
+_CHALLENGE_PLATFORM_PATH = "/cdn-cgi/challenge-platform"
+_SHOW_BROWSER_REASON = "收到手动显示请求，正在将 Chrome 窗口切到前台。"
+_NAVIGATION_URL_RE = re.compile(r"""https?://[^\s"'<>]+""", re.IGNORECASE)
+_OAUTH_PARAMETER_RE = re.compile(r"""\b(code|state|code_challenge)=[^\s"'<>;&]+""", re.IGNORECASE)
+
+
+def _format_navigation_error(exc: Exception) -> str:
+    detail = next((line.strip() for line in str(exc).splitlines() if line.strip()), "")
+    detail = _NAVIGATION_URL_RE.sub(lambda match: re.split(r"[?#]", match[0], maxsplit=1)[0], detail)
+    detail = _OAUTH_PARAMETER_RE.sub(r"\1=[redacted]", detail)[:160]
+    suffix = f"（{detail}）" if detail else ""
+    return f"打开授权页面失败（加载页面）：{type(exc).__name__}{suffix}。"
 
 _EMAIL_OTP_MARKERS = (
     "check your email",
@@ -439,6 +468,7 @@ class JobState:
     duplicate_ids: list[str] = field(default_factory=list)
     blocked_ids: list[str] = field(default_factory=list)
     login_stage: str = ""
+    browser_visible: bool = False
 
 
 @dataclass
@@ -452,7 +482,7 @@ class BannedAccountDeletion:
 
 
 class OAuthJobManager:
-    """Runs single or sequential OAuth login jobs in visible isolated Chrome windows."""
+    """Runs OAuth login jobs in isolated browser sessions."""
 
     def __init__(self, store: StateStore) -> None:
         self.store = store
@@ -460,6 +490,7 @@ class OAuthJobManager:
         self._task: Optional[asyncio.Task[None]] = None
         self._cancel_event = asyncio.Event()
         self._callback: CallbackSession | None = None
+        self._show_browser_event: asyncio.Event | None = None
         self._interruptible_task: asyncio.Task[Any] | None = None
         self._current_entry: AccountEntry | None = None
         self._pending_saves: dict[str, tuple[RunResult, str]] = {}
@@ -529,6 +560,8 @@ class OAuthJobManager:
                 and not self._skip_requested
                 and not self._cancel_event.is_set(),
             "login_stage": self._state.login_stage,
+            "browser_visible": self._state.browser_visible,
+            "can_show_browser": self._can_show_browser(),
             "wait_remaining_seconds": max(0, ceil(self._deadline - monotonic())) if self._deadline is not None else None,
             "can_extend_wait": self._can_extend_wait(),
             "helper": helper,
@@ -668,7 +701,7 @@ class OAuthJobManager:
         self._cancel_event.set()
         self._state.step = "cancelling"
         self._state.waiting_reason = ""
-        if self._interruptible_task is not None:
+        if self._interruptible_task is not None and not self._skip_requested:
             self._interruptible_task.cancel()
         self._log("收到取消指令，正在停止登录或等待已发出请求的回执。")
 
@@ -831,6 +864,8 @@ class OAuthJobManager:
                 await self._persist_batch()
         finally:
             self._callback = None
+            self._show_browser_event = None
+            self._state.browser_visible = False
             self._current_entry = None
             self._state.waiting_reason = ""
             self._state.login_stage = ""
@@ -916,33 +951,19 @@ class OAuthJobManager:
                     body = _CALLBACK_HTML if accepted else "当前授权已被拒绝，请返回控制台查看原因。"
             await route.fulfill(status=status, content_type="text/html; charset=utf-8", body=body)
 
+        start_hidden = config.headless_login and config.auto_fill_credentials
         try:
             self._state.login_stage = "launching_browser"
             async with async_playwright() as p:
+                self._check_cancelled()
                 browser = await self._launch_visible_browser(p)
                 context: BrowserContext | None = None
-                try:
-                    context = await browser.new_context(**({"proxy": proxy} if proxy else {}))
-                    await context.route(is_callback, handle_callback)
-                    page = await context.new_page()
-                    self._callback = session
-                    self._state.step = "logging_in"
-                    self._state.login_stage = "loading_page"
-                    self._log(f"[{entry.email}] 已打开独立浏览器窗口。")
-                    try:
-                        await page.goto(auth_url, wait_until="domcontentloaded", timeout=60_000)
-                    except Exception as exc:
-                        if not future.done():
-                            raise RuntimeError(f"打开授权页面失败（加载页面）：{type(exc).__name__}。") from exc
-                    return await self._wait_and_assist_login(
-                        page=page,
-                        entry=entry,
-                        auto_fill=config.auto_fill_credentials,
-                        auto_confirm_consent=config.auto_confirm_workspace_consent,
-                        callback_future=future,
-                    )
-                finally:
-                    self._callback = None
+                handle: _WindowHandle | None = None
+
+                async def close() -> None:
+                    if handle is not None and handle.cdp_session is not None:
+                        with suppress(Exception):
+                            await handle.cdp_session.detach()
                     if context is not None:
                         try:
                             await context.close()
@@ -952,12 +973,110 @@ class OAuthJobManager:
                         await browser.close()
                     except Exception as exc:
                         self._log(f"关闭浏览器失败（{type(exc).__name__}）。")
+
+                try:
+                    self._check_cancelled()
+                    context = await browser.new_context(**({"proxy": proxy} if proxy else {}))
+                    await context.route(is_callback, handle_callback)
+                    prev_pid = None
+                    if start_hidden and sys.platform == "darwin" and hasattr(browser, "new_browser_cdp_session"):
+                        prev_pid = await self._capture_frontmost_pid()
+                    page = await context.new_page()
+                    self._check_cancelled()
+                    if start_hidden:
+                        handle = await self._hide_browser_window(
+                            browser, context, page, prev_pid=prev_pid,
+                            should_abort=lambda: self._skip_requested or self._cancel_event.is_set(),
+                        )
+                    self._check_cancelled()
+                    self._callback = session
+                    self._state.step = "logging_in"
+                    self._state.login_stage = "loading_page"
+                    self._state.waiting_reason = ""
+                    self._state.browser_visible = handle is None
+                    if handle is not None:
+                        self._show_browser_event = asyncio.Event()
+                        self._log(f"[{entry.email}] 已在后台启动独立 Chrome 窗口（已隐藏）。")
+                    elif start_hidden:
+                        self._log(f"[{entry.email}] 已打开独立 Chrome 窗口（未能隐藏窗口，已保持可见）。")
+                    else:
+                        self._log(f"[{entry.email}] 已打开独立 Chrome 窗口。")
+
+                    async def reveal(reason: str, waiting: bool) -> None:
+                        # Both navigation and login polling call this serially. Retire the event
+                        # before awaiting the window operation to reject concurrent API requests.
+                        if self._show_browser_event is None or self._state.browser_visible or future.done():
+                            return
+                        self._check_cancelled()
+                        self._show_browser_event = None
+                        self._state.login_stage = "switching_to_visible"
+                        if waiting:
+                            self._state.step = "waiting_user"
+                            self._state.waiting_reason = reason
+                        await self._reveal_browser_window(page, handle)
+                        self._state.browser_visible = True
+                        self._log(f"[{entry.email}] 已将 Chrome 窗口切到前台。")
+
+                    await self._navigate_login_page(page, auth_url, future, reveal=reveal)
+                    self._check_cancelled()
+                    if future.done():
+                        return await future
+                    return await self._wait_and_assist_login(
+                        page=page,
+                        entry=entry,
+                        auto_fill=config.auto_fill_credentials,
+                        auto_confirm_consent=config.auto_confirm_workspace_consent,
+                        callback_future=future,
+                        on_reveal=reveal if self._show_browser_event is not None else None,
+                    )
+                finally:
+                    self._callback = None
+                    self._show_browser_event = None
+                    cleanup = asyncio.create_task(close())
+                    try:
+                        await asyncio.shield(cleanup)
+                    except asyncio.CancelledError:
+                        await asyncio.shield(cleanup)
+                        raise
         finally:
+            self._state.browser_visible = False
             self._deadline = None
             if future.done() and not future.cancelled():
                 future.exception()
             elif not future.done():
                 future.cancel()
+
+    async def _navigate_login_page(
+        self, page: Page, auth_url: str, callback_future: asyncio.Future[Any], *,
+        reveal: Callable[[str, bool], Awaitable[None]],
+    ) -> None:
+        async def show_if_requested() -> None:
+            if self._show_browser_event is not None and self._show_browser_event.is_set():
+                await reveal(_SHOW_BROWSER_REASON, False)
+                self._state.login_stage = "loading_page"
+                self._state.step = "logging_in"
+
+        navigation = asyncio.create_task(page.goto(auth_url, wait_until="domcontentloaded", timeout=60_000))
+        try:
+            while not navigation.done() and not callback_future.done():
+                await self._wait_for_login_progress({callback_future, navigation})
+                self._check_cancelled()
+                if not navigation.done() and not callback_future.done():
+                    await show_if_requested()
+            self._check_cancelled()
+            if not callback_future.done():
+                try:
+                    await navigation
+                except LoginCancelled:
+                    raise
+                except Exception as exc:
+                    raise RuntimeError(_format_navigation_error(exc)) from None
+                if not callback_future.done():
+                    await show_if_requested()
+        finally:
+            if not navigation.done():
+                navigation.cancel()
+            await asyncio.gather(navigation, return_exceptions=True)
 
     async def _write_oauth_result(
         self,
@@ -1417,19 +1536,192 @@ class OAuthJobManager:
             except Exception as fallback:
                 raise RuntimeError("无法启动浏览器，请安装 Chrome 或执行 uv run playwright install chromium。") from fallback
 
+    async def _run_jxa(self, script: str, *, timeout: float = 3.0) -> str | None:
+        spawn = asyncio.create_task(asyncio.create_subprocess_exec(
+            "osascript", "-l", "JavaScript", "-e", script,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        ))
+        output = None
+
+        async def reap() -> None:
+            with suppress(OSError):
+                proc = await spawn
+                with suppress(ProcessLookupError):
+                    proc.kill()
+                if output is None:
+                    await proc.communicate()
+                else:
+                    await output
+                await proc.wait()
+
+        try:
+            proc = await asyncio.shield(spawn)
+            output = asyncio.create_task(proc.communicate())
+            stdout, _ = await asyncio.wait_for(asyncio.shield(output), timeout)
+            return stdout.decode(errors="replace").strip() if proc.returncode == 0 else None
+        except (OSError, TimeoutError):
+            return None
+        finally:
+            if output is None or not output.done():
+                cleanup = asyncio.create_task(reap())
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError:
+                    await asyncio.shield(cleanup)
+                    raise
+
+    async def _capture_frontmost_pid(self) -> int | None:
+        if sys.platform != "darwin":
+            return None
+        value = await self._run_jxa(
+            'ObjC.import("AppKit"); var f = $.NSWorkspace.sharedWorkspace.frontmostApplication; '
+            'f && !f.isNil() ? String(f.processIdentifier) : "";'
+        )
+        try:
+            pid = int(value) if value else 0
+        except ValueError:
+            return None
+        return pid if pid > 0 else None
+
+    async def _get_browser_pid(self, browser: Any) -> int | None:
+        if not hasattr(browser, "new_browser_cdp_session"):
+            return None
+        cdp = None
+        try:
+            cdp = await browser.new_browser_cdp_session()
+            result = await cdp.send("SystemInfo.getProcessInfo")
+            for item in result.get("processInfo", []):
+                pid = item.get("id")
+                if item.get("type") == "browser" and type(pid) is int and pid > 0:
+                    return pid
+        except Exception:
+            return None
+        finally:
+            if cdp is not None:
+                with suppress(Exception):
+                    await cdp.detach()
+        return None
+
+    async def _hide_browser_window(
+        self, browser: Any, context: Any, page: Any, *,
+        prev_pid: int | None = None, should_abort: Callable[[], bool] = lambda: False,
+    ) -> _WindowHandle | None:
+        if should_abort():
+            return None
+        browser_pid = None
+        app_script = ""
+        if sys.platform == "darwin":
+            browser_pid = await self._get_browser_pid(browser)
+            if type(browser_pid) is int and browser_pid > 0:
+                app_script = (
+                    'ObjC.import("AppKit"); var app = '
+                    f'$.NSRunningApplication.runningApplicationWithProcessIdentifier({browser_pid}); '
+                )
+                hide_script = app_script + 'if (app && !app.isNil()) app.hide;'
+                if type(prev_pid) is int and prev_pid > 0 and prev_pid != browser_pid:
+                    hide_script += (
+                        ' var prev = '
+                        f'$.NSRunningApplication.runningApplicationWithProcessIdentifier({prev_pid}); '
+                        'if (prev && !prev.isNil()) prev.activateWithOptions(0);'
+                    )
+                for _ in range(4):
+                    if should_abort():
+                        return None
+                    if await self._run_jxa(hide_script) is None:
+                        break
+                    if should_abort():
+                        return None
+                    await asyncio.sleep(0.08)
+                    if should_abort():
+                        return None
+                    hidden = await self._run_jxa(app_script + 'app && !app.isNil() ? String(app.hidden) : "";')
+                    if should_abort():
+                        return None
+                    if hidden == "true":
+                        return _WindowHandle(browser_pid=browser_pid, hidden_via_macos=True)
+
+        if hasattr(context, "new_cdp_session") and not should_abort():
+            cdp = None
+            handle = None
+            try:
+                cdp = await context.new_cdp_session(page)
+                result = await cdp.send("Browser.getWindowForTarget")
+                window_id = result.get("windowId")
+                if type(window_id) is int and not should_abort():
+                    await cdp.send(
+                        "Browser.setWindowBounds",
+                        {"windowId": window_id, "bounds": {"windowState": "minimized"}},
+                    )
+                    if not should_abort():
+                        handle = _WindowHandle(
+                            browser_pid=browser_pid, minimized_via_cdp=True, window_id=window_id, cdp_session=cdp,
+                        )
+                        return handle
+            except Exception:
+                pass
+            finally:
+                if cdp is not None and handle is None:
+                    with suppress(Exception):
+                        await cdp.detach()
+        if app_script and not should_abort():
+            # A hide request may have taken effect after our last check.
+            await self._run_jxa(app_script + 'if (app && !app.isNil()) app.unhide;')
+        return None
+
+    async def _reveal_browser_window(self, page: Any, handle: _WindowHandle | None) -> None:
+        if handle is not None and handle.minimized_via_cdp and handle.cdp_session is not None and handle.window_id is not None:
+            cdp = handle.cdp_session
+            window = {"windowId": handle.window_id}
+            for attempt in range(4):
+                if attempt:
+                    await asyncio.sleep(0.25)
+                with suppress(Exception):
+                    await cdp.send("Browser.setWindowBounds", {**window, "bounds": {"windowState": "normal"}})
+                    result = await cdp.send("Browser.getWindowBounds", window)
+                    if result.get("bounds", {}).get("windowState") != "minimized":
+                        break
+        if hasattr(page, "bring_to_front"):
+            with suppress(Exception):
+                await page.bring_to_front()
+        if sys.platform == "darwin" and handle is not None:
+            pid = handle.browser_pid
+            if type(pid) is int and pid > 0:
+                with suppress(Exception):
+                    await self._run_jxa(
+                        'ObjC.import("AppKit"); var app = '
+                        f'$.NSRunningApplication.runningApplicationWithProcessIdentifier({pid}); '
+                        'if (app && !app.isNil()) { app.unhide; app.activateWithOptions(3); }'
+                    )
+
     @staticmethod
-    async def _has_human_verification(page: Page, *, body_text: str | None = None) -> bool:
-        for frame in page.frames:
+    async def _detect_human_verification(page: Page, *, body_text: str | None = None) -> str | None:
+        if _CHALLENGE_PLATFORM_PATH in (getattr(page, "url", "") or "").lower():
+            return f"url:{_CHALLENGE_PLATFORM_PATH}"
+        for frame in getattr(page, "frames", ()):
             url = (frame.url or "").lower()
-            if any(marker in url for marker in _CHALLENGE_IFRAME_MARKERS):
-                return True
+            if _CHALLENGE_PLATFORM_PATH in url:
+                return f"iframe:{_CHALLENGE_PLATFORM_PATH}"
+            for marker in _CHALLENGE_IFRAME_MARKERS:
+                if marker in url:
+                    return f"iframe:{marker}"
         if body_text is None:
             try:
                 body_text = await page.inner_text("body", timeout=1000)
             except Exception:
-                return False
-        text = body_text.lower()
-        return any(marker in text for marker in _CHALLENGE_TEXT_MARKERS)
+                body_text = ""
+        text = _CJK_WORD_BREAK_RE.sub("", " ".join(body_text.lower().split()))
+        for marker in _CHALLENGE_TEXT_MARKERS:
+            if marker in text:
+                return f"text:{marker}"
+        try:
+            title = (await page.title()).lower()
+        except Exception:
+            return None
+        return next((f"title:{marker}" for marker in _CHALLENGE_TITLE_MARKERS if marker in title), None)
+
+    @staticmethod
+    async def _has_human_verification(page: Page, *, body_text: str | None = None) -> bool:
+        return await OAuthJobManager._detect_human_verification(page, body_text=body_text) is not None
 
     @staticmethod
     async def _first_visible(page: Page, selector: str) -> Any:
@@ -1524,6 +1816,39 @@ class OAuthJobManager:
         self._deadline += 180
         self._log("当前人工等待已延长 180 秒。")
 
+    def _can_show_browser(self) -> bool:
+        return (
+            self._state.running
+            and self._show_browser_event is not None
+            and not self._show_browser_event.is_set()
+            and not self._state.browser_visible
+            and self._callback is not None
+            and not self._callback.future.done()
+            and not self._skip_requested
+            and not self._cancel_event.is_set()
+        )
+
+    def show_browser(self) -> None:
+        if not self._can_show_browser():
+            raise RuntimeError("当前没有可显示的后台浏览器窗口。")
+        assert self._show_browser_event is not None
+        self._show_browser_event.set()
+        self._log(_SHOW_BROWSER_REASON)
+
+    async def _wait_for_login_progress(
+        self, futures: set[asyncio.Future[Any]], *, timeout: float | None = None,
+    ) -> None:
+        event = self._show_browser_event
+        if event is None:
+            await asyncio.wait(futures, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+            return
+        show_browser_waiter = asyncio.create_task(event.wait())
+        try:
+            await asyncio.wait(futures | {show_browser_waiter}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            show_browser_waiter.cancel()
+            await asyncio.gather(show_browser_waiter, return_exceptions=True)
+
     async def _wait_and_assist_login(
         self,
         *,
@@ -1534,28 +1859,45 @@ class OAuthJobManager:
         callback_future: asyncio.Future[Any],
         poll_interval: float = 1.0,
         confirm_grace_seconds: float = 3.5,
+        on_reveal: Callable[[str, bool], Awaitable[None]] | None = None,
+        submit_grace_seconds: float = 8.0,
+        unknown_grace_seconds: float = 6.0,
     ) -> Any:
         attempted: dict[str, str] = {}
+        is_hidden = on_reveal is not None
+        submitted_at: dict[str, float] = {}
+        unknown_since: float | None = None
         clicked_confirm_pages: list[tuple[str, str]] = []
         last_confirm_click_at = 0.0
         confirm_error_count = 0
         missing_confirm_fp: Optional[tuple[str, str]] = None
         missing_confirm_ticks = 0
-        self._deadline = monotonic() + 300
+        if self._deadline is None:
+            self._deadline = monotonic() + 300
         last_hint = ""
+        current_url = ""
         post_click_delay = max(poll_interval, min(1.2, poll_interval * 1.2))
         submit_retry_delay = min(0.25, poll_interval)
 
-        def stage(name: str, reason: str = "") -> None:
-            nonlocal last_hint
+        async def stage(name: str, reason: str = "", *, signal: str | None = None) -> None:
+            nonlocal last_hint, unknown_since, is_hidden, missing_confirm_fp, missing_confirm_ticks
+            if name != "unknown_page":
+                unknown_since = None
+            if name != "workspace_consent":
+                missing_confirm_fp = None
+                missing_confirm_ticks = 0
+            if reason and reason != last_hint:
+                diagnostic = f"（命中：{signal}）" if signal else ""
+                self._log(f"[{entry.email}] ⏸ {reason}{diagnostic}")
+            if reason and is_hidden and on_reveal is not None:
+                await on_reveal(reason, True)
+                is_hidden = False
             self._state.login_stage = name
             self._state.waiting_reason = reason
             self._state.step = "waiting_user" if reason else "logging_in"
-            if reason and reason != last_hint:
-                self._log(f"[{entry.email}] ⏸ {reason}")
             last_hint = reason
 
-        stage("waiting_callback")
+        await stage("waiting_callback")
         while not callback_future.done():
             self._check_cancelled()
             if monotonic() >= self._deadline:
@@ -1572,18 +1914,37 @@ class OAuthJobManager:
             current_url = getattr(page, "url", "") or ""
             banned = detect_banned_account_error(current_url, raw_page_text)
             if banned is not None:
-                stage("account_banned")
+                await stage("account_banned")
                 raise AccountBanned(banned.message, error_code=banned.error_code, request_id=banned.request_id)
 
             wait_seconds = poll_interval
-            if await self._has_human_verification(page, body_text=raw_page_text):
-                stage("human_verification", "请在浏览器中手动完成人机验证。")
-            elif not auto_fill and not auto_confirm_consent:
-                stage("manual_login", "已关闭自动填写与自动授权，请在浏览器中完成登录。")
+            signal = await self._detect_human_verification(page, body_text=raw_page_text)
+            if callback_future.done():
+                break
+            if signal is not None:
+                await stage("human_verification", "请在浏览器中手动完成人机验证。", signal=signal)
             else:
+                if (
+                    is_hidden and on_reveal is not None
+                    and self._show_browser_event is not None and self._show_browser_event.is_set()
+                ):
+                    previous_stage = self._state.login_stage
+                    await on_reveal(_SHOW_BROWSER_REASON, False)
+                    is_hidden = False
+                    await stage(previous_stage)
+                    # The user or a redirect can change the page during window activation.
+                    continue
+                if not auto_fill and (is_hidden or not auto_confirm_consent):
+                    hint = (
+                        "已关闭自动填写与自动授权，请在浏览器中完成登录。"
+                        if not auto_confirm_consent else "已关闭自动填写，请在浏览器中完成登录。"
+                    )
+                    await stage("manual_login", hint)
+                    await self._wait_for_login_progress({callback_future}, timeout=wait_seconds)
+                    continue
                 page_text = raw_page_text.lower()
                 if any(marker in page_text for marker in _EMAIL_OTP_MARKERS):
-                    stage("email_otp", "请在浏览器中输入邮件验证码。")
+                    await stage("email_otp", "请在浏览器中输入邮件验证码。")
                 else:
                     picked = None
                     for name, selector, label in (
@@ -1597,29 +1958,38 @@ class OAuthJobManager:
                         if element is not None:
                             picked = name, element, label
                             break
+                    if callback_future.done():
+                        break
                     if picked is not None:
                         if not auto_fill:
-                            stage("manual_login", "已关闭自动填写，请在浏览器中完成登录。")
+                            await stage("manual_login", "已关闭自动填写，请在浏览器中完成登录。")
                         else:
                             name, element, label = picked
                             if name in attempted:
-                                stage(name, attempted[name])
+                                if is_hidden and name in submitted_at and monotonic() - submitted_at[name] < submit_grace_seconds:
+                                    await stage(name)
+                                else:
+                                    await stage(name, attempted[name])
                             elif name == "totp" and not entry.totp_secret:
-                                stage(name, "请在浏览器中手动输入认证器验证码。")
+                                await stage(name, "请在浏览器中手动输入认证器验证码。")
                             else:
                                 try:
                                     try:
                                         current = await element.input_value(timeout=2000)
                                     except TypeError:
                                         current = await element.input_value()
+                                    if callback_future.done():
+                                        break
                                     if current:
                                         hint = f"浏览器中的{label}已有内容，请确认后继续。"
                                     else:
                                         if name == "totp":
                                             info = generate_totp(entry.totp_secret)
                                             if info["remaining"] <= 3:
-                                                stage(name)
-                                                await asyncio.wait({callback_future}, timeout=info["remaining"] + 0.5)
+                                                await stage(name)
+                                                await self._wait_for_login_progress(
+                                                    {callback_future}, timeout=info["remaining"] + 0.5,
+                                                )
                                                 continue
                                             value = info["code"]
                                         else:
@@ -1628,36 +1998,50 @@ class OAuthJobManager:
                                             await element.fill(value, timeout=5000)
                                         except TypeError:
                                             await element.fill(value)
+                                        if callback_future.done():
+                                            break
                                         if await self._click_submit(page, retry_delay=submit_retry_delay):
+                                            submitted_at[name] = monotonic()
                                             hint = f"已填写并提交{label}，请检查浏览器是否已继续。"
                                             wait_seconds = post_click_delay
                                         else:
                                             hint = f"已填写{label}，请在浏览器中手动继续。"
+                                except LoginCancelled:
+                                    raise
                                 except Exception:
                                     hint = f"请在浏览器中核对{label}并继续。"
                                 attempted[name] = hint
-                                stage(name, hint)
+                                if is_hidden and name in submitted_at:
+                                    await stage(name)
+                                else:
+                                    await stage(name, hint)
                     else:
                         # Do not auto-confirm while any free-text input is visible on screen
                         other_input = await self._first_visible(
                             page,
                             'input[type="text"], input[type="tel"], input[type="number"], input[inputmode="numeric"], input:not([type]), textarea',
                         )
+                        if callback_future.done():
+                            break
                         if other_input is None and is_workspace_or_consent_page(current_url, page_text):
+                            if is_hidden:
+                                await stage("workspace_consent")
+                            fp = _page_confirm_fingerprint(current_url, page_text)
                             if not auto_confirm_consent:
-                                stage("workspace_consent", "请在浏览器中选择对应工作区（如 Business）并点击继续授权。")
+                                await stage("workspace_consent", "请在浏览器中选择对应工作区（如 Business）并点击继续授权。")
                             elif any(marker in page_text for marker in _CONSENT_ERROR_MARKERS):
-                                stage("workspace_consent", "工作区/授权页面出现异常提示，请在浏览器中检查并手动处理。")
+                                await stage("workspace_consent", "工作区/授权页面出现异常提示，请在浏览器中检查并手动处理。")
                             else:
-                                fp = _page_confirm_fingerprint(current_url, page_text)
                                 now = monotonic()
                                 if any(_is_same_confirm_screen(prev, fp) for prev in clicked_confirm_pages):
                                     if now - last_confirm_click_at >= confirm_grace_seconds:
-                                        stage("workspace_consent", "已按默认工作区自动点击继续，如未自动跳转请在浏览器中手动确认。")
+                                        await stage("workspace_consent", "已按默认工作区自动点击继续，如未自动跳转请在浏览器中手动确认。")
                                 elif len(clicked_confirm_pages) >= _MAX_AUTO_CONFIRM_CLICKS or confirm_error_count >= _MAX_AUTO_CONFIRM_ERRORS:
-                                    stage("workspace_consent", "已多次尝试自动点击继续授权，请在浏览器中手动确认。")
+                                    await stage("workspace_consent", "已多次尝试自动点击继续授权，请在浏览器中手动确认。")
                                 else:
                                     found = await self._find_confirm_button(page, allow_generic_submit=False)
+                                    if callback_future.done():
+                                        break
                                     if found is None:
                                         if missing_confirm_fp is not None and _is_same_confirm_screen(missing_confirm_fp, fp):
                                             missing_confirm_ticks += 1
@@ -1665,13 +2049,13 @@ class OAuthJobManager:
                                             missing_confirm_fp = fp
                                             missing_confirm_ticks = 1
                                         if missing_confirm_ticks >= 2:
-                                            stage("workspace_consent", "检测到工作区/授权确认页，未找到可点击的「继续」按钮，请在浏览器中手动确认。")
+                                            await stage("workspace_consent", "检测到工作区/授权确认页，未找到可点击的「继续」按钮，请在浏览器中手动确认。")
                                     else:
                                         missing_confirm_fp = None
                                         missing_confirm_ticks = 0
                                         confirm_btn, btn_label = found
                                         try:
-                                            stage("workspace_consent")
+                                            await stage("workspace_consent")
                                             await confirm_btn.click(timeout=5000)
                                             clicked_confirm_pages.append(fp)
                                             last_confirm_click_at = monotonic()
@@ -1683,16 +2067,25 @@ class OAuthJobManager:
                                                 break
                                             confirm_error_count += 1
                                             if confirm_error_count >= _MAX_AUTO_CONFIRM_ERRORS:
-                                                stage("workspace_consent", "自动点击继续授权失败，请在浏览器中手动点击继续。")
+                                                await stage("workspace_consent", "自动点击继续授权失败，请在浏览器中手动点击继续。")
                                         wait_seconds = post_click_delay
                         elif not page_text:
-                            stage("waiting_callback")
+                            await stage("waiting_callback")
                         else:
-                            stage("unknown_page", "等待授权回调。请检查浏览器页面是否还需要操作。")
-            await asyncio.wait({callback_future}, timeout=wait_seconds)
+                            if is_hidden:
+                                now = monotonic()
+                                if unknown_since is None:
+                                    unknown_since = now
+                                if now - unknown_since < unknown_grace_seconds:
+                                    await stage("unknown_page")
+                                else:
+                                    await stage("unknown_page", "等待授权回调。请检查浏览器页面是否还需要操作。")
+                            else:
+                                await stage("unknown_page", "等待授权回调。请检查浏览器页面是否还需要操作。")
+            await self._wait_for_login_progress({callback_future}, timeout=wait_seconds)
 
         try:
             return await callback_future
         except AccountBanned:
-            stage("account_banned")
+            await stage("account_banned")
             raise

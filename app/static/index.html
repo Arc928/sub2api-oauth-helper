@@ -25,7 +25,7 @@
             <h1>Sub2API OpenAI OAuth 本地登录助手</h1>
             <span class="version-tag mono">127.0.0.1:8787</span>
           </div>
-          <p class="subtitle">无后台自动扫描 · 独立隔离 Chrome 窗口 · 支持自动确认默认工作区 · 回调自动回写中转站</p>
+          <p class="subtitle">无后台自动扫描 · 默认后台隐藏 Chrome · 需验证时自动切到前台 · 回调自动回写中转站</p>
         </div>
       </div>
 
@@ -237,6 +237,14 @@
             <span class="switch-text">
               <strong>重登后自动开启调度</strong>
               <small>回写新 OAuth 凭据后自动调用 schedulable = true 恢复分发</small>
+            </span>
+          </label>
+          <label class="switch-card">
+            <input type="checkbox" id="cfg-headless-login" checked />
+            <span class="switch-track" aria-hidden="true"></span>
+            <span class="switch-text">
+              <strong>后台静默登录（按需切到前台）</strong>
+              <small>使用常规 Chrome 在后台隐藏运行；遇到 Cloudflare、邮箱验证码或其他需人工确认步骤时保留当前页面直接切到前台（macOS Dock 仍会显示图标）</small>
             </span>
           </label>
         </div>
@@ -490,7 +498,7 @@
                 <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3L2.5 16.5h15L10 3z"/><path d="M10 8v4M10 14.5h.01"/></svg>
               </div>
               <div>
-                <div class="waiting-title">需要你在 Chrome 窗口中手动完成</div>
+                <div class="waiting-title" id="waiting-title">需要你在 Chrome 窗口中手动完成</div>
                 <div class="waiting-reason" id="waiting-reason"></div>
               </div>
             </div>
@@ -535,6 +543,7 @@
                   取消当前任务
                 </button>
                 <span class="inline-msg" id="job-msg"></span>
+                <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-show-browser">显示 Chrome 窗口</button>
                 <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-skip-job">跳过当前账号</button>
                 <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-extend-wait">延长等待 180 秒</button>
                 <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-resume-job">续跑未执行项</button>

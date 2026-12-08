@@ -311,12 +311,16 @@ def create_app(
         return {"ok": True, **job_snapshot()}
 
     @application.post("/api/jobs/{action}")
-    async def control_job(action: Literal["skip", "retry-failed", "resume", "extend-wait"]) -> dict[str, Any]:
+    async def control_job(
+        action: Literal["skip", "retry-failed", "resume", "extend-wait", "show-browser"],
+    ) -> dict[str, Any]:
         try:
             if action == "skip":
                 await runner.skip()
             elif action == "extend-wait":
                 runner.extend_wait()
+            elif action == "show-browser":
+                runner.show_browser()
             else:
                 await runner.retry_batch(pending_only=action == "resume")
         except RuntimeError as exc:

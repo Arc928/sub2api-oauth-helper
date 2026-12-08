@@ -9,17 +9,29 @@ function loadApp(globals = {}) {
   const nodes = new Map();
   function element() {
     const classes = new Set();
+    const listeners = new Map();
     return {
       classes,
+      listeners,
       children: [],
       style: {},
       classList: {
         add: (name) => classes.add(name),
         remove: (name) => classes.delete(name),
+        contains: (name) => classes.has(name),
         toggle(name, enabled) {
           if (enabled) classes.add(name);
           else classes.delete(name);
         },
+      },
+      addEventListener(type, handler) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(handler);
+      },
+      async trigger(type, event = {}) {
+        for (const handler of listeners.get(type) || []) {
+          await handler(event);
+        }
       },
       append(child) { this.children.push(child); },
       replaceChildren() { this.children = []; },
@@ -39,6 +51,7 @@ function loadApp(globals = {}) {
       getElementById: node,
       createTextNode: (text) => text,
       createElement: element,
+      querySelectorAll() { return []; },
     },
     ...globals,
   });
@@ -1200,4 +1213,278 @@ test(".backup-hint does not override top spacing utility classes like .mt-6 and 
   assert(rule, "missing .backup-hint rule in styles.css");
   assert.doesNotMatch(rule, /(^|;)\s*margin\s*:/);
   assert.doesNotMatch(rule, /(^|;)\s*margin-top\s*:/);
+});
+
+test("headless login controls exist in index.html with balanced 2x2 switches grid", () => {
+  const html = readFileSync(new URL("../app/static/index.html", import.meta.url), "utf8");
+  const css = readFileSync(new URL("../app/static/styles.css", import.meta.url), "utf8");
+
+  assert.match(
+    html,
+    /<p class="subtitle">无后台自动扫描 · 默认后台隐藏 Chrome · 需验证时自动切到前台 · 回调自动回写中转站<\/p>/,
+  );
+
+  const configCard = html.match(/<details\b[^>]*id="config-details"[^>]*>[\s\S]*?<\/details>/)?.[0];
+  assert(configCard, "missing #config-details");
+  assert.match(configCard, /<input\b[^>]*type="checkbox"[^>]*id="cfg-headless-login"[^>]*checked/);
+  assert.match(configCard, /后台静默登录（按需切到前台）/);
+  assert.match(
+    configCard,
+    /使用常规 Chrome 在后台隐藏运行；遇到 Cloudflare、邮箱验证码或其他需人工确认步骤时保留当前页面直接切到前台（macOS Dock 仍会显示图标）/,
+  );
+  assert.match(configCard, /id="cfg-msg"><\/span>\s*<\/div>\s*<div\b[^>]*id="connection-results"/);
+  assert.equal((configCard.match(/class="switch-card"/g) || []).length, 4);
+
+  assert.match(html, /class="waiting-title"[^>]*id="waiting-title"[^>]*>需要你在 Chrome 窗口中手动完成</);
+  assert.match(html, /class="btn btn-secondary btn-sm hidden"[^>]*id="btn-show-browser"[^>]*>显示 Chrome 窗口</);
+  assert.match(html, /id="btn-show-browser"[\s\S]*id="btn-skip-job"[\s\S]*id="btn-extend-wait"/);
+
+  const switchesRule = css.match(/\.switches-grid\s*\{([^}]*)\}/)?.[1];
+  assert(switchesRule, "missing .switches-grid rule");
+  assert.match(switchesRule, /grid-template-columns\s*:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/);
+});
+
+test("CONFIG_FIELDS recognizes headless_login in raw config JSON without unknown field errors", () => {
+  const { run } = loadApp();
+  const { inspectBackupPayload } = run("({ inspectBackupPayload })");
+
+  const bare = inspectBackupPayload({
+    base_url: "https://sub.example.com",
+    headless_login: false,
+    auto_fill_credentials: true,
+  });
+  assert.equal(bare.ok, true);
+  assert.equal(bare.scope, "config");
+  assert.equal(bare.isBare, true);
+  assert.equal(bare.error, "");
+});
+
+test("headless_login defaults to true in renderConfig, emits in buildConfigPayload, and marks unsaved changes", () => {
+  const { node, run } = loadApp();
+  const { renderConfig, buildConfigPayload, hasUnsavedConfigChanges } = run(
+    "({ renderConfig, buildConfigPayload, hasUnsavedConfigChanges })",
+  );
+  const legacyCfg = {
+    base_url: "https://sub2api.example.com",
+    auth_mode: "api_key",
+    api_key: "sk-live",
+    default_group_ids: [1],
+    default_proxy_id: null,
+    default_concurrency: 3,
+    default_priority: 50,
+    enable_schedulable_after_reauth: true,
+    auto_fill_credentials: true,
+    auto_confirm_workspace_consent: true,
+    local_browser_proxy: "",
+  };
+
+  // Legacy config missing headless_login defaults to true
+  renderConfig(legacyCfg);
+  assert.equal(node("cfg-headless-login").checked, true);
+  assert.equal(buildConfigPayload().headless_login, true);
+  assert.equal(hasUnsavedConfigChanges(), false);
+
+  // Toggling off marks config dirty
+  node("cfg-headless-login").checked = false;
+  assert.equal(buildConfigPayload().headless_login, false);
+  assert.equal(hasUnsavedConfigChanges(), true);
+
+  // Explicit false is respected and clean
+  renderConfig({ ...legacyCfg, headless_login: false });
+  assert.equal(node("cfg-headless-login").checked, false);
+  assert.equal(buildConfigPayload().headless_login, false);
+  assert.equal(hasUnsavedConfigChanges(), false);
+
+  // Toggling back on marks config dirty
+  node("cfg-headless-login").checked = true;
+  assert.equal(hasUnsavedConfigChanges(), true);
+});
+
+test("renderJob and renderBatchDetails handle headless, switching_to_visible, and visible browser states", () => {
+  const { node, nodes, run } = loadApp();
+  nodes.set("job-stepper", null);
+  const rows = node("accounts-tbody");
+  const { state, renderJob } = run("showToast = () => {}; ({ state, renderJob })");
+  state.accounts = [{ id: "a", email: "first@example.com" }];
+
+  // 1. Hidden background Chrome logging_in with show-browser available
+  renderJob({
+    ...runningJob,
+    step: "logging_in",
+    login_stage: "email",
+    browser_visible: false,
+    can_show_browser: true,
+  });
+  assert(!node("btn-show-browser").classes.has("hidden"));
+  assert.equal(node("job-login-stage").textContent, "输入邮箱 · 后台隐藏");
+  assert.match(rows.innerHTML, /正在后台隐藏运行 Chrome，需人工确认时会自动切到前台/);
+  assert(node("waiting-banner").classes.has("hidden"));
+
+  // 2. Switching to visible during logging_in hides button, shows switching stage without 后台隐藏
+  renderJob({
+    ...runningJob,
+    step: "logging_in",
+    login_stage: "switching_to_visible",
+    browser_visible: false,
+    can_show_browser: false,
+  });
+  assert(node("btn-show-browser").classes.has("hidden"));
+  assert.equal(node("job-login-stage").textContent, "正在将 Chrome 切到前台");
+  assert.match(rows.innerHTML, /正在将 Chrome 切到前台/);
+
+  // 3. Waiting user while switching_to_visible / browser_visible: false updates waiting-title
+  renderJob({
+    ...runningJob,
+    step: "waiting_user",
+    login_stage: "switching_to_visible",
+    browser_visible: false,
+    can_show_browser: false,
+    waiting_reason: "检测到 Cloudflare 验证，正在切到前台",
+    wait_remaining_seconds: 120,
+  });
+  assert(!node("waiting-banner").classes.has("hidden"));
+  assert.equal(node("waiting-title").textContent, "正在将 Chrome 切到前台");
+  assert.equal(node("waiting-reason").textContent, "检测到 Cloudflare 验证，正在切到前台");
+  assert.equal(node("job-login-stage").textContent, "正在将 Chrome 切到前台 · 剩余 120 秒");
+
+  // 3b. While Chrome is being brought to foreground during switching_to_visible, do not append "Chrome 窗口已显示"
+  renderJob({
+    ...runningJob,
+    step: "waiting_user",
+    login_stage: "switching_to_visible",
+    browser_visible: true,
+    can_show_browser: false,
+    waiting_reason: "检测到 Cloudflare 验证，正在切到前台",
+    wait_remaining_seconds: 119,
+  });
+  assert.equal(node("waiting-title").textContent, "正在将 Chrome 切到前台");
+  assert.equal(node("job-login-stage").textContent, "正在将 Chrome 切到前台 · 剩余 119 秒");
+
+  // 4. Waiting user while browser_visible: false (even before stage flips) still updates waiting-title
+  renderJob({
+    ...runningJob,
+    step: "waiting_user",
+    login_stage: "human_verification",
+    browser_visible: false,
+    can_show_browser: false,
+    waiting_reason: "检测到人机验证",
+  });
+  assert.equal(node("waiting-title").textContent, "正在将 Chrome 切到前台");
+  assert.equal(node("job-login-stage").textContent, "人机验证 · 后台隐藏");
+
+  // 5. Visible Chrome window in waiting_user restores normal waiting-title and shows visible label
+  renderJob({
+    ...runningJob,
+    step: "waiting_user",
+    login_stage: "human_verification",
+    browser_visible: true,
+    can_show_browser: false,
+    waiting_reason: "请完成人机验证",
+    wait_remaining_seconds: 95,
+  });
+  assert(node("btn-show-browser").classes.has("hidden"));
+  assert.equal(node("waiting-title").textContent, "需要你在 Chrome 窗口中手动完成");
+  assert.equal(node("job-login-stage").textContent, "人机验证 · Chrome 窗口已显示 · 剩余 95 秒");
+
+  // 6. Visible Chrome window in logging_in uses default step hint
+  renderJob({
+    ...runningJob,
+    step: "logging_in",
+    login_stage: "password",
+    browser_visible: true,
+    can_show_browser: false,
+  });
+  assert.equal(node("job-login-stage").textContent, "输入密码 · Chrome 窗口已显示");
+  assert.match(rows.innerHTML, /正在等待浏览器返回授权结果/);
+  assert.doesNotMatch(rows.innerHTML, /正在后台隐藏运行 Chrome/);
+
+  // 7. Legacy snapshot omitting browser_visible does not emit browser mode suffix
+  renderJob({
+    ...runningJob,
+    step: "logging_in",
+    login_stage: "loading_page",
+  });
+  assert(node("btn-show-browser").classes.has("hidden"));
+  assert.equal(node("job-login-stage").textContent, "加载授权页面");
+  assert.match(rows.innerHTML, /正在等待浏览器返回授权结果/);
+
+  // 8. Non-browser phase (exchanging) does not emit browser mode suffix
+  renderJob({
+    ...runningJob,
+    step: "exchanging",
+    login_stage: "waiting_callback",
+    browser_visible: false,
+    can_show_browser: false,
+  });
+  assert.equal(node("job-login-stage").textContent, "等待回调");
+});
+
+test("clicking #btn-show-browser posts /api/jobs/show-browser, updates state, and handles 409 errors", async () => {
+  const calls = [];
+  let respond;
+  const { node, nodes, run } = loadApp({
+    setTimeout: () => 1,
+    fetch: (url, options = {}) => new Promise((resolve) => {
+      calls.push({ url, method: options.method });
+      respond = resolve;
+    }),
+  });
+  nodes.set("job-stepper", null);
+  const { bindEvents, toasts } = run(`
+    const toasts = [];
+    showToast = (text, type) => toasts.push({ text, type });
+    ({ bindEvents, toasts });
+  `);
+  bindEvents();
+
+  const btn = node("btn-show-browser");
+  const clickPromise = btn.trigger("click");
+  assert.equal(btn.disabled, true);
+  await Promise.resolve();
+  assert.deepEqual(calls, [{ url: "/api/jobs/show-browser", method: "POST" }]);
+
+  // Re-clicking while in-flight is ignored
+  await btn.trigger("click");
+  assert.equal(calls.length, 1);
+
+  respond({
+    ok: true,
+    json: async () => ({
+      ok: true,
+      job: {
+        ...runningJob,
+        step: "logging_in",
+        login_stage: "switching_to_visible",
+        browser_visible: false,
+        can_show_browser: false,
+      },
+      accounts: [{ id: "a", email: "first@example.com" }],
+    }),
+  });
+  await clickPromise;
+
+  assert.equal(btn.disabled, false);
+  assert(btn.classes.has("hidden"));
+  assert.equal(node("job-msg").textContent, "");
+  assert.equal(node("job-login-stage").textContent, "正在将 Chrome 切到前台");
+  assert.equal(toasts.length, 1);
+  assert.equal(toasts[0].text, "正在将 Chrome 切到前台...");
+  assert.equal(toasts[0].type, "ok");
+
+  // 409 conflict reports detail in #job-msg without adding a success toast
+  const errPromise = btn.trigger("click");
+  assert.equal(btn.disabled, true);
+  await Promise.resolve();
+  assert.equal(calls.length, 2);
+  respond({
+    ok: false,
+    status: 409,
+    json: async () => ({ detail: "当前没有可显示的后台浏览器窗口。" }),
+  });
+  await errPromise;
+
+  assert.equal(btn.disabled, false);
+  assert.equal(node("job-msg").textContent, "当前没有可显示的后台浏览器窗口。");
+  assert.match(node("job-msg").className, /\berr\b/);
+  assert.equal(toasts.length, 1);
 });

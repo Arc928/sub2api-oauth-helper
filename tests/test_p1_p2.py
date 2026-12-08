@@ -48,6 +48,47 @@ def test_backup_holds_latest_commit(tmp_path):
     assert [account.id for account in loaded.list_accounts()] == [entry.id, newer.id]
 
 
+@pytest.mark.parametrize("scope", ["config", "all", "raw", "legacy"])
+def test_headless_login_persists_and_round_trips_in_config_backups(tmp_path, scope):
+    path = tmp_path / "state.json"
+    legacy_config = {"base_url": BASE}
+    path.write_text(json.dumps({"config": legacy_config, "accounts": []}), encoding="utf-8")
+    store = StateStore(path)
+    assert Sub2APIConfig().headless_login is True
+    assert store.get_config().headless_login is True
+
+    with TestClient(create_app(store)) as client:
+        saved = client.put("/api/config", json={**legacy_config, "headless_login": False})
+        assert saved.status_code == 200
+        assert saved.json()["config"]["headless_login"] is False
+        assert StateStore(path).get_config().headless_login is False
+        export_scope = scope if scope in ("config", "all") else "config"
+        exported = client.get("/api/storage/export", params={"scope": export_scope})
+        assert exported.status_code == 200
+        assert exported.json()["config"]["headless_login"] is False
+        backup = exported.json()
+        if scope == "raw":
+            backup = {"headless_login": False}
+        elif scope == "legacy":
+            backup["config"].pop("headless_login")
+
+    incoming_value = scope == "legacy"
+    with TestClient(create_app(store)) as client:
+        updated = client.put("/api/config", json={**legacy_config, "headless_login": not incoming_value})
+        assert updated.status_code == 200
+        payload = {"backup": backup, "restore_config": True}
+        preview = client.post("/api/storage/import", json=payload)
+        assert preview.status_code == 200
+        assert {
+            "field": "headless_login", "label": "后台静默登录", "before": not incoming_value, "after": incoming_value,
+        } in preview.json()["config_summary"]["changes"]
+        assert StateStore(path).get_config().headless_login is not incoming_value
+        applied = client.post("/api/storage/import", json={**payload, "preview": False})
+        assert applied.status_code == 200
+        assert client.get("/api/state").json()["config"]["headless_login"] is incoming_value
+    assert StateStore(path).get_config().headless_login is incoming_value
+
+
 def test_blank_error_does_not_consume_callback():
     async def test():
         future = asyncio.get_running_loop().create_future()
