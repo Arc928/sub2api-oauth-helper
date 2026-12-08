@@ -40,6 +40,7 @@ _CONFIG_LABELS = {
     "enable_schedulable_after_reauth": "重登后自动开启调度",
     "auto_fill_credentials": "自动填写凭据",
     "auto_confirm_workspace_consent": "自动确认默认工作区与授权",
+    "headless_login": "后台静默登录",
     "local_browser_proxy": "本地浏览器代理",
 }
 

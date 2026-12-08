@@ -5,7 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 import stat
+from contextlib import asynccontextmanager
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pyotp
@@ -22,7 +25,11 @@ from app.models import (
 )
 from app.oauth_runner import (
     AccountBanned,
+    LoginCancelled,
+    LoginSkipped,
     OAuthJobManager,
+    _WindowHandle,
+    _format_navigation_error,
     detect_banned_account_error,
     is_confirm_button_text,
     is_workspace_or_consent_page,
@@ -755,6 +762,771 @@ class _FakePage:
 
     def locator(self, selector: str) -> _FakeLocator:
         return _FakeLocator(self.locators.get(selector, []))
+
+
+_AUTH_URL = "https://auth.example/oauth/authorize"
+_CALLBACK_URL = "http://localhost:1455/auth/callback?code=code&state=expected"
+_LOGIN_SELECTORS = {
+    "email": 'input[type="email"], input[name="email"], input[name="username"], input[autocomplete="username"]',
+    "password": 'input[type="password"], input[name="password"], input[autocomplete="current-password"]',
+    "totp": 'input[autocomplete="one-time-code"], input[name="code"], input[inputmode="numeric"]',
+    "submit": 'button[type="submit"], input[type="submit"]',
+}
+
+
+class _BrowserPage(_FakePage):
+    def __init__(self, *, url="about:blank", body_text="", title="", **kwargs):
+        super().__init__(url=url, body_text=body_text, **kwargs)
+        self.page_title = title
+        self.on_goto = None
+        self.on_reveal = None
+        self.on_close = None
+        self.visited = []
+
+    async def title(self):
+        return self.page_title
+
+    async def goto(self, url, **kwargs):
+        self.visited.append(url)
+        if self.on_goto:
+            await self.on_goto(url)
+
+    async def complete_callback(self):
+        assert self.matches_callback(_CALLBACK_URL)
+
+        async def fulfill(status, **kwargs):
+            assert status == 200
+
+        await self.callback_handler(SimpleNamespace(request=SimpleNamespace(url=_CALLBACK_URL), fulfill=fulfill))
+
+
+@pytest.fixture
+def browser_login(tmp_path, monkeypatch):
+    runner = OAuthJobManager(StateStore(tmp_path / "state.json"))
+    entry = AccountEntry(id="account", email="login@example.com", password="test-password")
+    events = []
+    runner._state.running = True
+
+    @asynccontextmanager
+    async def playwright():
+        yield object()
+
+    async def fast_poll(**kwargs):
+        return await assist(
+            **kwargs, poll_interval=0.001, submit_grace_seconds=0.02,
+            unknown_grace_seconds=0.02, confirm_grace_seconds=0.02,
+        )
+
+    assist = runner._wait_and_assist_login
+    monkeypatch.setattr("app.oauth_runner.async_playwright", playwright)
+    monkeypatch.setattr(runner, "_wait_and_assist_login", fast_poll)
+
+    def install(page, *, hide=True):
+        async def detach():
+            events.append("detach CDP")
+
+        handle = _WindowHandle(
+            minimized_via_cdp=True, window_id=1, cdp_session=SimpleNamespace(detach=detach),
+        )
+
+        async def launch(_):
+            events.append("launch")
+
+            async def new_context(**options):
+                events.append(("context", options))
+
+                async def route(matcher, handler):
+                    page.matches_callback = matcher
+                    page.callback_handler = handler
+
+                async def new_page():
+                    return page
+
+                async def close():
+                    events.append("close context")
+                    if page.on_close:
+                        await page.on_close()
+
+                return SimpleNamespace(route=route, new_page=new_page, close=close)
+
+            async def close():
+                events.append("close browser")
+
+            return SimpleNamespace(new_context=new_context, close=close)
+
+        async def hide_window(browser, context, current_page, *, prev_pid, should_abort):
+            assert current_page is page
+            assert prev_pid is None  # Fake browsers never invoke the AppKit subprocess.
+            assert not should_abort()
+            events.append("hide")
+            return handle if hide else None
+
+        async def reveal_window(current_page, current_handle):
+            assert current_page is page
+            assert current_handle is handle
+            status = runner.get_status()
+            assert status["login_stage"] == "switching_to_visible"
+            assert status["browser_visible"] is False
+            assert status["can_show_browser"] is False
+            events.append("reveal")
+            if page.on_reveal:
+                await page.on_reveal()
+
+        monkeypatch.setattr(runner, "_launch_visible_browser", launch)
+        monkeypatch.setattr(runner, "_hide_browser_window", hide_window)
+        monkeypatch.setattr(runner, "_reveal_browser_window", reveal_window)
+
+    async def login(config=None):
+        return await asyncio.wait_for(
+            runner._login_in_browser(entry, config or Sub2APIConfig(), {"auth_url": _AUTH_URL, "state": "expected"}),
+            timeout=1,
+        )
+
+    return SimpleNamespace(
+        runner=runner, entry=entry, events=events, install=install, login=login,
+    )
+
+
+def test_hidden_login_automates_credentials_totp_and_consent(browser_login, monkeypatch):
+    browser_login.entry.totp_secret = "test-secret"
+    monkeypatch.setattr("app.oauth_runner.generate_totp", lambda _: {"remaining": 15, "code": "123456"})
+    monkeypatch.setattr("app.oauth_runner.monotonic", lambda: 0.0)
+    runner = browser_login.runner
+    page = _BrowserPage()
+    buttons = {}
+    fields = {name: _FakeElement() for name in ("email", "password", "totp")}
+    stages = iter(("email", "password", "totp", "workspace"))
+    reads_to_transition = 0
+    read_body = page.inner_text
+
+    def submit():
+        nonlocal reads_to_transition
+        reads_to_transition = 2
+
+    async def tick(*args, **kwargs):
+        nonlocal reads_to_transition
+        if reads_to_transition:
+            assert runner.get_status()["step"] == "logging_in"
+            reads_to_transition -= 1
+            if reads_to_transition == 0:
+                advance()
+        return await read_body(*args, **kwargs)
+
+    def advance():
+        status = runner.get_status()
+        assert status["step"] == "logging_in"
+        assert status["can_show_browser"] is True
+        assert status["browser_visible"] is False
+        stage = next(stages)
+        page.url = f"https://auth.example/{stage}"
+        page.body_text = {
+            "email": "Enter email", "password": "Enter password", "totp": "Authenticator verification code",
+            "workspace": "Choose a workspace",
+        }[stage]
+        locators = {}
+        if stage in fields:
+            locators[_LOGIN_SELECTORS[stage]] = [fields[stage]]
+            button = _FakeElement(text="Continue", on_click=submit)
+        else:
+            button = _FakeElement(text="Continue", on_click=lambda: runner.submit_manual_callback(_CALLBACK_URL))
+        buttons[stage] = button
+        locators[_LOGIN_SELECTORS["submit"]] = [button]
+        page.locators = locators
+
+    async def start(_):
+        advance()
+
+    page.on_goto = start
+    page.inner_text = tick
+    browser_login.install(page)
+    assert asyncio.run(browser_login.login()) == ("code", "expected")
+    assert [field.value for field in fields.values()] == ["login@example.com", "test-password", "123456"]
+    assert [button.click_count for button in buttons.values()] == [1] * 4
+    assert browser_login.events == [
+        "launch", ("context", {}), "hide", "detach CDP", "close context", "close browser",
+    ]
+    assert runner.get_status()["can_show_browser"] is False
+
+
+@pytest.mark.parametrize("settings", [{"headless_login": False}, {"auto_fill_credentials": False}])
+def test_visible_login_starts_directly(browser_login, settings):
+    visible = _BrowserPage()
+
+    async def goto(_):
+        status = browser_login.runner.get_status()
+        assert status["browser_visible"] is True
+        assert status["can_show_browser"] is False
+        await visible.complete_callback()
+
+    visible.on_goto = goto
+    browser_login.install(visible)
+    assert asyncio.run(browser_login.login(Sub2APIConfig(**settings))) == ("code", "expected")
+    assert browser_login.runner.get_status()["browser_visible"] is False
+    assert browser_login.events == ["launch", ("context", {}), "close context", "close browser"]
+
+
+def test_hide_failure_keeps_browser_visible(browser_login):
+    page = _BrowserPage()
+
+    async def navigate(_):
+        status = browser_login.runner.get_status()
+        assert status["browser_visible"] is True
+        assert status["can_show_browser"] is False
+        await page.complete_callback()
+
+    page.on_goto = navigate
+    browser_login.install(page, hide=False)
+    assert asyncio.run(browser_login.login()) == ("code", "expected")
+    assert browser_login.events == ["launch", ("context", {}), "hide", "close context", "close browser"]
+
+
+@pytest.mark.parametrize("challenge,signal", [
+    ({"frame_urls": ["https://challenges.cloudflare.com/turnstile?state=private-state"]}, "iframe:challenges.cloudflare.com"),
+    ({"url": "https://auth.example/cdn-cgi/challenge-platform?code=private-code"}, "url:/cdn-cgi/challenge-platform"),
+    ({"frame_urls": ["https://auth.example/cdn-cgi/challenge-platform"]}, "iframe:/cdn-cgi/challenge-platform"),
+    ({"title": "Just a moment... private-title"}, "title:just a moment"),
+    ({"body_text": "正 在 验 证 您 是 否 是 真 人 private-text"}, "text:正在验证您是否是真人"),
+])
+def test_challenge_reveals_same_page_with_safe_signal(browser_login, challenge, signal):
+    page = _BrowserPage(**{"url": "https://auth.example/challenge", **challenge})
+    runner = browser_login.runner
+    field = _FakeElement()
+    button = _FakeElement(text="Continue")
+    page.locators = {_LOGIN_SELECTORS["email"]: [field], _LOGIN_SELECTORS["submit"]: [button]}
+    browser_login.install(page)
+    read = page.inner_text
+
+    async def complete_after_verification_pauses(*args, **kwargs):
+        status = runner.get_status()
+        if status["login_stage"] == "human_verification":
+            assert status["step"] == "waiting_user"
+            assert status["waiting_reason"] == "请在浏览器中手动完成人机验证。"
+            assert status["browser_visible"] is True
+            await page.complete_callback()
+        return await read(*args, **kwargs)
+
+    page.inner_text = complete_after_verification_pauses
+    config = Sub2APIConfig(local_browser_proxy="http://proxy.example:8080")
+    assert asyncio.run(browser_login.login(config)) == ("code", "expected")
+    assert field.value == ""
+    assert button.click_count == 0
+    assert page.visited == [_AUTH_URL]
+    assert browser_login.events == [
+        "launch", ("context", {"proxy": {"server": "http://proxy.example:8080"}}),
+        "hide", "reveal", "detach CDP", "close context", "close browser",
+    ]
+    logs = str(runner.get_status()["logs"])
+    assert logs.count(f"请在浏览器中手动完成人机验证。（命中：{signal}）") == 1
+    assert "private-" not in logs
+
+
+@pytest.mark.parametrize("scenario,stage,reads_to_reveal", [
+    ("email_otp", "email_otp", 1),
+    ("missing_totp", "totp", 1),
+    ("consent_disabled", "workspace_consent", 1),
+    ("consent_error", "workspace_consent", 1),
+    ("consent_unclickable", "workspace_consent", 2),
+    ("consent_stall", "workspace_consent", 3),
+    ("submit_stall", "password", 3),
+    ("prefilled", "password", 1),
+    ("missing_submit", "password", 1),
+    ("fill_error", "password", 1),
+    ("unknown", "unknown_page", 3),
+])
+def test_manual_steps_reveal_in_place_once(browser_login, scenario, stage, reads_to_reveal, monkeypatch):
+    current_url = "https://auth.example/login"
+    settings = {}
+    locators = {}
+    submitted = _FakeElement(text="Continue")
+    if scenario == "email_otp":
+        body = "Check your email"
+    elif scenario == "missing_totp":
+        body = "Authenticator verification code"
+        locators[_LOGIN_SELECTORS["totp"]] = [_FakeElement()]
+    elif scenario.startswith("consent"):
+        current_url = "https://auth.example/workspace"
+        body = "Select a workspace"
+        if scenario == "consent_disabled":
+            settings["auto_confirm_workspace_consent"] = False
+        elif scenario == "consent_error":
+            body += "\nAccess denied: policy_denied"
+        submitted.enabled = scenario == "consent_stall"
+        locators[_LOGIN_SELECTORS["submit"]] = [submitted]
+    elif scenario == "unknown":
+        body = "Loading…"
+    else:
+        body = "Enter your password"
+        field = _FakeElement(value="already entered" if scenario == "prefilled" else "")
+        locators[_LOGIN_SELECTORS["password"]] = [field]
+        if scenario != "missing_submit":
+            locators[_LOGIN_SELECTORS["submit"]] = [submitted]
+        if scenario == "fill_error":
+            async def fail(*args, **kwargs):
+                raise RuntimeError("fill failed")
+
+            monkeypatch.setattr(field, "fill", fail)
+
+    page = _BrowserPage(url=current_url, body_text=body, locators=locators)
+    reads = []
+    now = 0.0
+    read_body = page.inner_text
+    runner = browser_login.runner
+    monkeypatch.setattr("app.oauth_runner.monotonic", lambda: now)
+
+    async def count_reads(*args, **kwargs):
+        nonlocal now
+        status = runner.get_status()
+        reads.append((status["login_stage"], status["step"], status["browser_visible"]))
+        now += 0.012
+        if len(reads) == reads_to_reveal + 3:
+            await page.complete_callback()
+        return await read_body(*args, **kwargs)
+
+    async def check_reveal():
+        assert len(reads) == reads_to_reveal
+        assert runner.get_status()["step"] == "waiting_user"
+
+    page.inner_text = count_reads
+    page.on_reveal = check_reveal
+    browser_login.install(page)
+    assert asyncio.run(browser_login.login(Sub2APIConfig(**settings))) == ("code", "expected")
+    assert page.visited == [_AUTH_URL]
+    assert browser_login.events == [
+        "launch", ("context", {}), "hide", "reveal", "detach CDP", "close context", "close browser",
+    ]
+    assert submitted.click_count == (1 if scenario in {"submit_stall", "consent_stall"} else 0)
+    assert all(read == (stage, "waiting_user", True) for read in reads[reads_to_reveal:])
+    if scenario in {"submit_stall", "unknown", "consent_stall"}:
+        assert (stage, "logging_in", False) in reads[:reads_to_reveal]
+
+
+def test_transient_unknown_page_stays_hidden(browser_login):
+    page = _BrowserPage(url="https://auth.example/login", body_text="Redirecting…")
+    read = page.inner_text
+
+    async def finish_after_first_tick(*args, **kwargs):
+        if browser_login.runner.get_status()["login_stage"] == "unknown_page":
+            assert browser_login.runner.get_status()["step"] == "logging_in"
+            await page.complete_callback()
+        return await read(*args, **kwargs)
+
+    page.inner_text = finish_after_first_tick
+    browser_login.install(page)
+    assert asyncio.run(browser_login.login()) == ("code", "expected")
+    assert "reveal" not in browser_login.events
+
+
+def test_banned_hidden_account_does_not_reveal(browser_login):
+    page = _BrowserPage(url=BANNED_PAGE_URL, body_text=BANNED_PAGE_BODY, title="Just a moment...")
+    browser_login.install(page)
+    with pytest.raises(AccountBanned, match="account_deactivated"):
+        asyncio.run(browser_login.login())
+    assert "reveal" not in browser_login.events
+    assert browser_login.events[-3:] == ["detach CDP", "close context", "close browser"]
+
+
+@pytest.mark.parametrize("timing", ["hidden_navigation", "visible_navigation", "challenge_check"])
+def test_callback_wins_before_reveal(browser_login, timing):
+    page = _BrowserPage(url="https://auth.example/login")
+    browser_login.install(page)
+    runner = browser_login.runner
+    if timing == "challenge_check":
+        async def title():
+            runner.show_browser()
+            await page.complete_callback()
+            return "Just a moment..."
+
+        page.title = title
+    else:
+        async def navigate(_):
+            if timing == "hidden_navigation":
+                runner.show_browser()
+            await page.complete_callback()
+            await asyncio.Future()
+
+        page.on_goto = navigate
+
+    config = Sub2APIConfig(headless_login=timing != "visible_navigation")
+    assert asyncio.run(browser_login.login(config)) == ("code", "expected")
+    assert "reveal" not in browser_login.events
+
+
+def test_navigation_error_is_sanitized(browser_login):
+    page = _BrowserPage()
+
+    async def fail(_):
+        raise OSError(
+            "\nPage.goto: Could not open https://auth.example/oauth?state=state-secret&code_challenge=pkce-secret"
+            "#code=code-secret\nCall log: state=extra-secret"
+        )
+
+    page.on_goto = fail
+    browser_login.install(page)
+    with pytest.raises(RuntimeError) as caught:
+        asyncio.run(browser_login.login())
+    assert str(caught.value) == "打开授权页面失败（加载页面）：OSError（Page.goto: Could not open https://auth.example/oauth）。"
+    assert caught.value.__suppress_context__
+
+
+def test_format_navigation_error_limits_detail_and_redacts_bare_parameters():
+    assert _format_navigation_error(ValueError("  \n")) == "打开授权页面失败（加载页面）：ValueError。"
+    assert _format_navigation_error(OSError("A" * 180)) == f"打开授权页面失败（加载页面）：OSError（{'A' * 160}）。"
+    assert _format_navigation_error(RuntimeError("code=private&state=private")) == (
+        "打开授权页面失败（加载页面）：RuntimeError（code=[redacted]&state=[redacted]）。"
+    )
+
+
+def test_show_browser_endpoint_reveals_during_initial_navigation_without_interrupting_it(browser_login):
+    runner = browser_login.runner
+    page = _BrowserPage()
+    browser_login.install(page)
+
+    async def test():
+        navigating = asyncio.Event()
+        navigation_finished = asyncio.Event()
+        revealing = asyncio.Event()
+        finish_reveal = asyncio.Event()
+        finish_navigation = asyncio.Event()
+
+        async def navigate(_):
+            navigating.set()
+            try:
+                await finish_navigation.wait()
+                await page.complete_callback()
+            finally:
+                navigation_finished.set()
+
+        async def reveal():
+            revealing.set()
+            await finish_reveal.wait()
+
+        page.on_goto = navigate
+        page.on_reveal = reveal
+        transport = httpx.ASGITransport(app=create_app(runner.store, runner))
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            async def assert_unavailable():
+                response = await client.post("/api/jobs/show-browser")
+                assert response.status_code == 409
+                assert response.json() == {"detail": "当前没有可显示的后台浏览器窗口。"}
+
+            await assert_unavailable()
+            login = asyncio.create_task(browser_login.login())
+            await asyncio.wait_for(navigating.wait(), 0.5)
+            assert runner.get_status()["can_show_browser"] is True
+            response = await client.post("/api/jobs/show-browser")
+            assert response.status_code == 200
+            assert response.json()["ok"] is True
+            assert response.json()["job"]["can_show_browser"] is False
+            await assert_unavailable()
+            await asyncio.wait_for(revealing.wait(), 0.5)
+            assert runner.get_status()["browser_visible"] is False
+            assert not navigation_finished.is_set()
+            finish_reveal.set()
+            while not runner.get_status()["browser_visible"]:
+                await asyncio.sleep(0)
+            assert runner.get_status()["login_stage"] == "loading_page"
+            assert not navigation_finished.is_set()
+            await assert_unavailable()
+            finish_navigation.set()
+            assert await login == ("code", "expected")
+            assert runner.get_status()["browser_visible"] is False
+            assert page.visited == [_AUTH_URL]
+            await assert_unavailable()
+
+    asyncio.run(asyncio.wait_for(test(), 1))
+
+
+def test_show_browser_endpoint_wakes_hidden_poll_and_continues_autofill(browser_login, monkeypatch):
+    runner = browser_login.runner
+    page = _BrowserPage(url="https://auth.example/login")
+    field = _FakeElement()
+    browser_login.install(page)
+
+    async def test():
+        polling = asyncio.Event()
+        wait = runner._wait_for_login_progress
+
+        async def wait_for_progress(futures, *, timeout=None):
+            if timeout is not None:
+                polling.set()
+                timeout = 60
+            await wait(futures, timeout=timeout)
+
+        def submit():
+            assert runner.get_status()["browser_visible"] is True
+            assert runner.get_status()["step"] == "logging_in"
+            runner.submit_manual_callback(_CALLBACK_URL)
+
+        button = _FakeElement(text="Continue", on_click=submit)
+
+        async def reveal():
+            page.body_text = "Enter your email"
+            page.locators = {_LOGIN_SELECTORS["email"]: [field], _LOGIN_SELECTORS["submit"]: [button]}
+
+        page.on_reveal = reveal
+        monkeypatch.setattr(runner, "_wait_for_login_progress", wait_for_progress)
+        login = asyncio.create_task(browser_login.login())
+        await asyncio.wait_for(polling.wait(), timeout=0.5)
+        transport = httpx.ASGITransport(app=create_app(runner.store, runner))
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            response = await client.post("/api/jobs/show-browser")
+            assert response.status_code == 200
+            assert response.json()["job"]["can_show_browser"] is False
+        assert await login == ("code", "expected")
+        assert button.click_count == 1
+        assert field.value == browser_login.entry.email
+        assert page.visited == [_AUTH_URL]
+
+    asyncio.run(test())
+
+
+@pytest.mark.parametrize("phase", ["launch", "hide", "navigation", "wait", "reveal", "close"])
+@pytest.mark.parametrize("action", ["skip", "cancel"])
+def test_hidden_login_interrupts_without_leaking_resources(browser_login, monkeypatch, phase, action):
+    runner = browser_login.runner
+    page = _BrowserPage(body_text="Verify that you are human" if phase == "reveal" else "")
+    browser_login.install(page)
+
+    async def test():
+        entered = asyncio.Event()
+        cleaned = asyncio.Event()
+        allow_close = asyncio.Event()
+
+        async def block(*args, **kwargs):
+            entered.set()
+            try:
+                await asyncio.Future()
+            finally:
+                cleaned.set()
+
+        async def close():
+            entered.set()
+            await allow_close.wait()
+            cleaned.set()
+
+        if phase == "launch":
+            monkeypatch.setattr(runner, "_launch_visible_browser", block)
+        elif phase == "hide":
+            monkeypatch.setattr(runner, "_hide_browser_window", block)
+        elif phase == "navigation":
+            page.on_goto = block
+        elif phase == "wait":
+            monkeypatch.setattr(page, "inner_text", block)
+        elif phase == "reveal":
+            page.on_reveal = block
+        else:
+            page.on_close = close
+
+            async def navigate(_):
+                await page.complete_callback()
+
+            page.on_goto = navigate
+        login = asyncio.create_task(runner._interruptible(runner._login_in_browser(
+            browser_login.entry, Sub2APIConfig(), {"auth_url": _AUTH_URL, "state": "expected"},
+        )))
+        await asyncio.wait_for(entered.wait(), 0.5)
+        if phase in {"navigation", "wait"}:
+            runner.show_browser()
+        await getattr(runner, action)()
+        allow_close.set()
+        with pytest.raises(LoginSkipped if action == "skip" else LoginCancelled):
+            await asyncio.wait_for(login, 0.5)
+        assert cleaned.is_set()
+        assert runner.get_status()["browser_visible"] is False
+        assert runner.get_status()["can_show_browser"] is False
+        assert runner._callback is None
+        if phase != "launch":
+            assert browser_login.events[-2:] == ["close context", "close browser"]
+        if phase not in {"launch", "hide"}:
+            assert browser_login.events[-3] == "detach CDP"
+
+    asyncio.run(test())
+
+
+@pytest.mark.parametrize("chrome_installed", [True, False])
+def test_browser_launcher_uses_plain_headed_options(browser_login, chrome_installed):
+    browser = object()
+    launch = AsyncMock(side_effect=[browser] if chrome_installed else [OSError("Unavailable"), browser])
+    result = asyncio.run(browser_login.runner._launch_visible_browser(SimpleNamespace(
+        chromium=SimpleNamespace(launch=launch),
+    )))
+    assert result is browser
+    expected = [{"channel": "chrome", "headless": False}]
+    if not chrome_installed:
+        expected.append({"headless": False})
+    assert [call.kwargs for call in launch.await_args_list] == expected
+
+
+@pytest.mark.parametrize("prev_pid", [101, 202, True, 0, "101); app.unhide; //"])
+def test_appkit_hides_retries_and_restores_only_target_pids(browser_login, monkeypatch, prev_pid):
+    runner = browser_login.runner
+    monkeypatch.setattr("app.oauth_runner.sys", SimpleNamespace(platform="darwin"))
+    sleep = AsyncMock()
+    monkeypatch.setattr("app.oauth_runner.asyncio", SimpleNamespace(sleep=sleep))
+    cdp = SimpleNamespace(send=AsyncMock(return_value={"processInfo": [
+        {"type": "renderer", "id": 303}, {"type": "browser", "id": True}, {"type": "browser", "id": 202},
+    ]}), detach=AsyncMock())
+    browser = SimpleNamespace(new_browser_cdp_session=AsyncMock(return_value=cdp))
+    jxa = AsyncMock(side_effect=["", "false", "", "true", ""])
+    monkeypatch.setattr(runner, "_run_jxa", jxa)
+    page = SimpleNamespace(bring_to_front=AsyncMock())
+
+    async def test():
+        handle = await runner._hide_browser_window(browser, object(), page, prev_pid=prev_pid)
+        assert handle == _WindowHandle(browser_pid=202, hidden_via_macos=True)
+        await runner._reveal_browser_window(page, handle)
+
+    asyncio.run(test())
+    cdp.send.assert_awaited_once_with("SystemInfo.getProcessInfo")
+    cdp.detach.assert_awaited_once()
+    page.bring_to_front.assert_awaited_once()
+    hide, check, retry, recheck, reveal = [call.args[0] for call in jxa.await_args_list]
+    assert hide == retry
+    assert check == recheck
+    assert all("runningApplicationWithProcessIdentifier(202)" in script for script in (hide, check, reveal))
+    assert "app.hide" in hide and "app.hidden" in check
+    assert ("prev.activateWithOptions(0)" in hide) is (prev_pid == 101)
+    assert "app.unhide; app.activateWithOptions(3);" in reveal
+    assert sleep.await_count == 2
+
+
+@pytest.mark.parametrize("when", ["before_hide", "after_hide", "during_poll"])
+def test_appkit_hide_stops_on_abort(browser_login, monkeypatch, when):
+    runner = browser_login.runner
+    monkeypatch.setattr("app.oauth_runner.sys", SimpleNamespace(platform="darwin"))
+    browser_pid = AsyncMock(return_value=101)
+    monkeypatch.setattr(runner, "_get_browser_pid", browser_pid)
+    aborted = when == "before_hide"
+    scripts = []
+
+    async def jxa(script):
+        nonlocal aborted
+        scripts.append(script)
+        if when == "after_hide" or "app.hidden" in script:
+            aborted = True
+        return "true"
+
+    monkeypatch.setattr(runner, "_run_jxa", jxa)
+    monkeypatch.setattr("app.oauth_runner.asyncio", SimpleNamespace(sleep=AsyncMock()))
+    new_cdp_session = AsyncMock()
+    result = asyncio.run(runner._hide_browser_window(
+        object(), SimpleNamespace(new_cdp_session=new_cdp_session), object(), should_abort=lambda: aborted,
+    ))
+    assert result is None
+    assert len(scripts) == {"before_hide": 0, "after_hide": 1, "during_poll": 2}[when]
+    new_cdp_session.assert_not_awaited()
+
+
+@pytest.mark.parametrize("platform", ["darwin", "linux"])
+def test_cdp_minimize_and_retry_restore_after_animation(browser_login, monkeypatch, platform):
+    runner = browser_login.runner
+    monkeypatch.setattr("app.oauth_runner.sys", SimpleNamespace(platform=platform))
+    sleep = AsyncMock()
+    monkeypatch.setattr("app.oauth_runner.asyncio", SimpleNamespace(sleep=sleep))
+    monkeypatch.setattr(runner, "_get_browser_pid", AsyncMock(return_value=101))
+    jxa = AsyncMock(side_effect=[None, ""] if platform == "darwin" else [])
+    monkeypatch.setattr(runner, "_run_jxa", jxa)
+    cdp = SimpleNamespace(send=AsyncMock(side_effect=[
+        {"windowId": 7}, {}, {}, {"bounds": {"windowState": "minimized"}},
+        {}, {"bounds": {"windowState": "normal"}},
+    ]), detach=AsyncMock())
+    context = SimpleNamespace(new_cdp_session=AsyncMock(return_value=cdp))
+    page = SimpleNamespace(bring_to_front=AsyncMock())
+
+    async def test():
+        handle = await runner._hide_browser_window(object(), context, page)
+        assert handle == _WindowHandle(
+            browser_pid=101 if platform == "darwin" else None,
+            minimized_via_cdp=True, window_id=7, cdp_session=cdp,
+        )
+        await runner._reveal_browser_window(page, handle)
+
+    asyncio.run(test())
+    window = {"windowId": 7}
+    restore = ("Browser.setWindowBounds", {**window, "bounds": {"windowState": "normal"}})
+    assert [call.args for call in cdp.send.await_args_list] == [
+        ("Browser.getWindowForTarget",),
+        ("Browser.setWindowBounds", {**window, "bounds": {"windowState": "minimized"}}),
+        restore, ("Browser.getWindowBounds", window), restore, ("Browser.getWindowBounds", window),
+    ]
+    sleep.assert_awaited_once_with(0.25)
+    page.bring_to_front.assert_awaited_once()
+    assert jxa.await_count == (2 if platform == "darwin" else 0)
+
+
+@pytest.mark.parametrize("pid", [True, -1, 0, "123", None])
+def test_invalid_browser_process_ids_are_never_interpolated(browser_login, monkeypatch, pid):
+    runner = browser_login.runner
+    monkeypatch.setattr("app.oauth_runner.sys", SimpleNamespace(platform="darwin"))
+    cdp = SimpleNamespace(send=AsyncMock(return_value={"processInfo": [{"type": "browser", "id": pid}]}), detach=AsyncMock())
+    browser = SimpleNamespace(new_browser_cdp_session=AsyncMock(return_value=cdp))
+    jxa = AsyncMock()
+    monkeypatch.setattr(runner, "_run_jxa", jxa)
+
+    async def test():
+        assert await runner._hide_browser_window(browser, object(), object()) is None
+        await runner._reveal_browser_window(object(), _WindowHandle(browser_pid=pid))
+
+    asyncio.run(test())
+    cdp.detach.assert_awaited_once()
+    jxa.assert_not_awaited()
+
+
+@pytest.mark.parametrize("error", [OSError("Unavailable"), asyncio.CancelledError()])
+def test_failed_or_cancelled_cdp_hide_detaches_session(browser_login, monkeypatch, error):
+    runner = browser_login.runner
+    monkeypatch.setattr("app.oauth_runner.sys", SimpleNamespace(platform="linux"))
+    cdp = SimpleNamespace(
+        send=AsyncMock(side_effect=[{"windowId": 7}, error]), detach=AsyncMock(),
+    )
+    context = SimpleNamespace(new_cdp_session=AsyncMock(return_value=cdp))
+    if isinstance(error, asyncio.CancelledError):
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(runner._hide_browser_window(object(), context, object()))
+    else:
+        assert asyncio.run(runner._hide_browser_window(object(), context, object())) is None
+    cdp.detach.assert_awaited_once()
+
+
+@pytest.mark.parametrize("interrupt", ["timeout", "spawn", "communicate"])
+def test_jxa_interrupt_kills_and_reaps_subprocess(browser_login, monkeypatch, interrupt):
+    runner = browser_login.runner
+
+    async def test():
+        entered = asyncio.Event()
+        killed = asyncio.Event()
+        release_spawn = asyncio.Event()
+
+        async def communicate():
+            if interrupt == "communicate":
+                entered.set()
+            await killed.wait()
+            return b"", b""
+
+        proc = SimpleNamespace(communicate=communicate, kill=killed.set, wait=AsyncMock(return_value=-9))
+
+        async def spawn(*args, **kwargs):
+            assert args == ("osascript", "-l", "JavaScript", "-e", "example")
+            assert kwargs == {"stdout": asyncio.subprocess.PIPE, "stderr": asyncio.subprocess.PIPE}
+            if interrupt == "spawn":
+                entered.set()
+                await release_spawn.wait()
+            return proc
+
+        monkeypatch.setattr("app.oauth_runner.asyncio.create_subprocess_exec", spawn)
+        if interrupt == "timeout":
+            assert await runner._run_jxa("example", timeout=0) is None
+        else:
+            jxa = asyncio.create_task(runner._run_jxa("example"))
+            await entered.wait()
+            jxa.cancel()
+            release_spawn.set()
+            with pytest.raises(asyncio.CancelledError):
+                await jxa
+        assert killed.is_set()
+        proc.wait.assert_awaited_once()
+
+    asyncio.run(asyncio.wait_for(test(), 1))
 
 
 @pytest.mark.parametrize("scenario", ["standalone", "turnstile", "inline", "manual", "unreadable_body"])

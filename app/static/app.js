@@ -42,6 +42,7 @@ const CONFIG_FIELDS = new Set([
   "enable_schedulable_after_reauth",
   "auto_fill_credentials",
   "auto_confirm_workspace_consent",
+  "headless_login",
   "local_browser_proxy",
 ]);
 
@@ -269,6 +270,7 @@ function hasUnsavedConfigChanges() {
     current.enable_schedulable_after_reauth !== (cfg.enable_schedulable_after_reauth !== false) ||
     current.auto_fill_credentials !== (cfg.auto_fill_credentials !== false) ||
     current.auto_confirm_workspace_consent !== (cfg.auto_confirm_workspace_consent !== false) ||
+    current.headless_login !== (cfg.headless_login !== false) ||
     current.local_browser_proxy !== String(cfg.local_browser_proxy ?? "").trim()
   );
 }
@@ -785,6 +787,8 @@ function renderConfig(cfg) {
   $("cfg-auto-fill").checked = cfg.auto_fill_credentials !== false;
   $("cfg-auto-confirm-consent").checked = cfg.auto_confirm_workspace_consent !== false;
   $("cfg-enable-sched").checked = cfg.enable_schedulable_after_reauth !== false;
+  const headlessEl = $("cfg-headless-login");
+  if (headlessEl) headlessEl.checked = cfg.headless_login !== false;
   $("cfg-group-ids-raw").value = (cfg.default_group_ids || []).join(",");
 
   const preview = $("cfg-summary-preview");
@@ -964,7 +968,15 @@ function renderAccounts() {
         if (isRunning) {
           const step = jobStepInfo(job.step);
           statusHtml = `<span class="pill ${step.cls}">${escapeHtml(step.label)}</span>`;
-          message = (job.step === "waiting_user" && job.waiting_reason) || step.hint;
+          if (job.step === "waiting_user" && job.waiting_reason) {
+            message = job.waiting_reason;
+          } else if (job.step === "logging_in" && job.login_stage === "switching_to_visible") {
+            message = "正在将 Chrome 切到前台";
+          } else if (job.step === "logging_in" && job.browser_visible === false) {
+            message = "正在后台隐藏运行 Chrome，需人工确认时会自动切到前台";
+          } else {
+            message = step.hint;
+          }
         } else if (isQueued) {
           statusHtml = '<span class="pill pill-queued">排队中</span>';
           message = "等待前面账号完成";
@@ -1155,6 +1167,7 @@ function renderLogs(job, previousRun) {
 const STAGE_LABELS = {
   launching_browser: "启动浏览器", loading_page: "加载授权页面", human_verification: "人机验证",
   email_otp: "邮箱验证码", totp: "认证器验证码", workspace_consent: "工作区授权",
+  switching_to_visible: "正在将 Chrome 切到前台",
   unknown_page: "等待浏览器操作", waiting_callback: "等待回调", manual_login: "手动登录",
   email: "输入邮箱", password: "输入密码", account_banned: "账号已封禁",
 };
@@ -1163,12 +1176,22 @@ function renderBatchDetails(job) {
   const items = job.items || [];
   const pending = items.some((item) => item.status === "pending");
   const retryable = items.some((item) => ["error", "cancelled", "skipped"].includes(item.status));
+  $("btn-show-browser")?.classList.toggle("hidden", !job.can_show_browser);
   $("btn-skip-job").classList.toggle("hidden", !job.can_skip);
   $("btn-extend-wait").classList.toggle("hidden", !job.can_extend_wait);
   $("btn-resume-job").classList.toggle("hidden", job.running || !pending);
   $("btn-retry-failed").classList.toggle("hidden", job.running || !retryable);
+  const inBrowserPhase = Boolean(job.running) && (job.step === "logging_in" || job.step === "waiting_user");
+  const browserModeLabel = !inBrowserPhase || job.login_stage === "switching_to_visible"
+    ? ""
+    : job.browser_visible === true
+      ? "Chrome 窗口已显示"
+      : job.browser_visible === false
+        ? "后台隐藏"
+        : "";
   $("job-login-stage").textContent = [
     STAGE_LABELS[job.login_stage],
+    browserModeLabel,
     job.wait_remaining_seconds == null ? "" : "剩余 " + job.wait_remaining_seconds + " 秒",
   ].filter(Boolean).join(" · ");
   const notes = [
@@ -1226,6 +1249,13 @@ function renderJob(job) {
   const waitingBanner = $("waiting-banner");
   if (job.running && job.step === "waiting_user" && job.waiting_reason) {
     waitingBanner.classList.remove("hidden");
+    const waitingTitle = $("waiting-title");
+    if (waitingTitle) {
+      waitingTitle.textContent =
+        job.login_stage === "switching_to_visible" || job.browser_visible === false
+          ? "正在将 Chrome 切到前台"
+          : "需要你在 Chrome 窗口中手动完成";
+    }
     $("waiting-reason").textContent = job.waiting_reason;
   } else {
     waitingBanner.classList.add("hidden");
@@ -1362,6 +1392,7 @@ function buildConfigPayload() {
     enable_schedulable_after_reauth: Boolean($("cfg-enable-sched")?.checked),
     auto_fill_credentials: Boolean($("cfg-auto-fill")?.checked),
     auto_confirm_workspace_consent: Boolean($("cfg-auto-confirm-consent")?.checked),
+    headless_login: Boolean($("cfg-headless-login")?.checked),
     local_browser_proxy: String($("cfg-browser-proxy")?.value ?? "").trim(),
   };
 }
@@ -1573,16 +1604,19 @@ function bindEvents() {
     resolveResult("confirm_written");
   });
 
-  for (const [id, action] of [
+  for (const [id, action, successToast] of [
+    ["btn-show-browser", "show-browser", "正在将 Chrome 切到前台..."],
     ["btn-skip-job", "skip"], ["btn-extend-wait", "extend-wait"],
     ["btn-resume-job", "resume"], ["btn-retry-failed", "retry-failed"],
   ]) {
-    $(id).addEventListener("click", async () => {
+    $(id)?.addEventListener("click", async () => {
       const button = $(id);
+      if (button.disabled) return;
       button.disabled = true;
       try {
         await syncJobState("/api/jobs/" + action, { method: "POST" });
         setMsg("job-msg", "");
+        if (successToast) showToast(successToast, "ok");
       } catch (err) {
         setMsg("job-msg", err.message, true);
       } finally {
