@@ -18,6 +18,7 @@ from app.models import (
     AccountEntry,
     AccountUpdateRequest,
     BatchSnapshot,
+    ExportScope,
     RunResult,
     Sub2APIConfig,
 )
@@ -26,6 +27,99 @@ from app.totp_utils import normalize_totp_secret
 DEFAULT_DATA_PATH = Path(__file__).resolve().parent.parent / "data" / "state.json"
 _STORAGE_THREAD = ThreadPoolExecutor(max_workers=1, thread_name_prefix="state-store")
 T = TypeVar("T")
+_INVALID_BACKUP_FORMAT = "备份文件格式无效：需包含 config（可选 accounts）或有效的连接配置对象。"
+_INVALID_BACKUP_FIELDS = "备份包含无效的配置、账号字段或 2FA 密钥。"
+_CONFIG_LABELS = {
+    "base_url": "Sub2API 地址",
+    "auth_mode": "鉴权方式",
+    "api_key": "管理员密钥 / Token",
+    "default_group_ids": "默认分组 ID",
+    "default_proxy_id": "默认出站代理 ID",
+    "default_concurrency": "默认并发",
+    "default_priority": "默认优先级",
+    "enable_schedulable_after_reauth": "重登后自动开启调度",
+    "auto_fill_credentials": "自动填写凭据",
+    "auto_confirm_workspace_consent": "自动确认默认工作区与授权",
+    "local_browser_proxy": "本地浏览器代理",
+}
+
+
+def _parse_backup_account(raw_entry: Any) -> AccountEntry:
+    if not isinstance(raw_entry, dict):
+        raise ValueError("invalid account entry")
+    for field, minimum, maximum in (
+        ("target_account_id", 1, None),
+        ("sub2api_proxy_id", 1, None),
+        ("concurrency", 0, 1000),
+        ("priority", 0, 10000),
+    ):
+        value = raw_entry.get(field)
+        if value is None:
+            continue
+        if type(value) is not int or value < minimum or (maximum is not None and value > maximum):
+            raise ValueError(f"invalid {field}")
+    group_ids = raw_entry.get("group_ids", [])
+    if not isinstance(group_ids, list) or any(type(value) is not int or value < 1 for value in group_ids):
+        raise ValueError("invalid group_ids")
+
+    item = AccountEntry.model_validate(raw_entry)
+    item.email = item.email.strip()
+    if not item.email or not item.password:
+        raise ValueError("missing account credentials")
+    item.totp_secret = normalize_totp_secret(item.totp_secret)
+    return item
+
+
+def _compare_backup_config(
+    current: Sub2APIConfig, incoming: Sub2APIConfig, keep_existing_api_key_if_empty: bool,
+    will_restore_config: bool, secrets_redacted: bool,
+) -> tuple[Sub2APIConfig, dict[str, Any]]:
+    incoming_has_api_key = bool(incoming.api_key)
+    current_has_api_key = bool(current.api_key)
+    effective = incoming
+    if keep_existing_api_key_if_empty and not incoming_has_api_key and current_has_api_key:
+        effective = incoming.model_copy(update={"api_key": current.api_key})
+        api_key_action = "kept_existing"
+    elif incoming.api_key == current.api_key:
+        api_key_action = "unchanged"
+    elif not current_has_api_key:
+        api_key_action = "set"
+    elif incoming_has_api_key:
+        api_key_action = "updated"
+    else:
+        api_key_action = "cleared"
+
+    api_key_changed = effective.api_key != current.api_key
+    before = current.model_dump(exclude={"api_key"})
+    after = effective.model_dump(exclude={"api_key"})
+    key_status_after = {"updated": "已设置（将更新）", "set": "已设置", "cleared": "未设置（将清空）"}
+    changes: list[dict[str, Any]] = []
+    for field in Sub2APIConfig.model_fields:
+        label = _CONFIG_LABELS[field]
+        if field == "api_key":
+            if api_key_changed:
+                changes.append({
+                    "field": field,
+                    "label": label,
+                    "before": "已设置" if current_has_api_key else "未设置",
+                    "after": key_status_after[api_key_action],
+                    "redacted": True,
+                })
+        elif before[field] != after[field]:
+            changes.append({"field": field, "label": label, "before": before[field], "after": after[field]})
+
+    return effective, {
+        "will_restore": will_restore_config,
+        "changed": bool(changes),
+        "connection_changed": (
+            effective.base_url != current.base_url or effective.auth_mode != current.auth_mode or api_key_changed
+        ),
+        "incoming_base_url": incoming.base_url,
+        "incoming_has_api_key": incoming_has_api_key,
+        "secrets_redacted": secrets_redacted,
+        "api_key_action": api_key_action,
+        "changes": changes,
+    }
 
 
 class StorageError(Exception):
@@ -181,70 +275,130 @@ class StateStore:
         with self._lock:
             self._save(self._config, self._accounts, batch.model_copy(deep=True))
 
-    def export_state(self) -> dict[str, Any]:
+    def export_state(self, scope: ExportScope = "all", include_secrets: bool = True) -> dict[str, Any]:
         with self._lock:
             self.require_writable()
-            return {
+            if scope not in ("all", "config"):
+                raise ValueError("不支持的导出范围。")
+            if scope == "all" and not include_secrets:
+                raise ValueError("完整备份包含账号登录凭据，不支持脱敏导出；如需脱敏请仅导出连接配置。")
+
+            exported_at = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+            config_data = self._config.model_dump()
+            if not include_secrets:
+                config_data["api_key"] = ""
+            backup = {
                 "version": 1,
-                "config": self._config.model_dump(),
-                "accounts": [entry.model_dump() for entry in self._accounts],
+                "scope": scope,
+                "exported_at": exported_at,
+                "secrets_redacted": not include_secrets,
+                "config": config_data,
             }
+            if scope == "all":
+                backup["accounts"] = [entry.model_dump() for entry in self._accounts]
+            return backup
 
     def import_state(
         self, backup: dict[str, Any], strategy: str, preview: bool, restore_config: bool,
-        pending_ids: set[str],
+        pending_ids: set[str], import_accounts: bool = True, keep_existing_api_key_if_empty: bool = True,
     ) -> dict[str, Any]:
         with self._lock:
             self.require_writable()
-            version = backup.get("version", 1)  # Legacy state.json files had no version.
-            if type(version) is not int or version != 1:
+            if not isinstance(backup, dict):
+                raise ValueError(_INVALID_BACKUP_FORMAT)
+            if "version" in backup and (type(backup["version"]) is not int or backup["version"] != 1):
                 raise ValueError("不支持此备份版本。")
-            if not isinstance(backup.get("accounts"), list) or not isinstance(backup.get("config"), dict):
-                raise ValueError("备份必须包含 config 和 accounts。")
-            try:
+            scope = backup.get("scope")
+            if "scope" in backup and scope not in ("all", "config"):
+                raise ValueError("不支持此备份范围。")
+
+            if "config" in backup:
                 config_data = backup["config"]
-                if config_data.get("default_proxy_id") == 0:
+                has_accounts = backup.get("accounts") is not None
+                if has_accounts and scope == "config":
+                    raise ValueError("纯配置备份不应包含账号列表。")
+                if not has_accounts and scope == "all":
+                    raise ValueError("完整备份缺少账号列表。")
+                raw_accounts = backup["accounts"] if has_accounts else []
+                if not isinstance(config_data, dict) or not isinstance(raw_accounts, list):
+                    raise ValueError(_INVALID_BACKUP_FORMAT)
+            elif backup and backup.keys() <= Sub2APIConfig.model_fields.keys():
+                config_data = backup
+                has_accounts = False
+                raw_accounts = []
+            else:
+                raise ValueError(_INVALID_BACKUP_FORMAT)
+
+            try:
+                proxy_id = config_data.get("default_proxy_id")
+                if type(proxy_id) is int and proxy_id == 0:
                     config_data = {**config_data, "default_proxy_id": None}
+                if any(isinstance(config_data.get(field), bool) for field in (
+                    "default_proxy_id", "default_concurrency", "default_priority",
+                )):
+                    raise ValueError("invalid numeric config field")
                 imported_config = Sub2APIConfig.model_validate(config_data)
-                incoming = [AccountEntry.model_validate(entry) for entry in backup["accounts"]]
-                for item in incoming:
-                    if not item.email.strip() or not item.password:
-                        raise ValueError("missing account credentials")
-                    item.email = item.email.strip()
-                    item.totp_secret = normalize_totp_secret(item.totp_secret)
             except ValueError as exc:
-                raise ValueError("备份包含无效的配置、账号字段或 2FA 密钥。") from exc
-            candidate = self._accounts.copy()
-            ids = {item.id for item in candidate}
-            by_email = {item.email.casefold(): idx for idx, item in reversed(list(enumerate(candidate)))}
-            report: dict[str, Any] = {"preview": preview, "added": 0, "overwritten": 0, "skipped": 0, "duplicates": [], "blocked": []}
-            for item in incoming:
-                email = item.email.casefold()
-                if email in by_email:
-                    report["duplicates"].append(item.email)
-                    if strategy == "skip":
-                        report["skipped"] += 1
-                        continue
-                    if strategy == "overwrite":
-                        index = by_email[email]
-                        existing = candidate[index]
-                        if existing.id in pending_ids or (
-                            existing.run_result and existing.run_result.status == "reconcile_required"
-                        ):
-                            report["blocked"].append(existing.email)
+                raise ValueError(_INVALID_BACKUP_FIELDS) from exc
+            will_import_accounts = has_accounts and import_accounts
+            if not restore_config and not will_import_accounts:
+                raise ValueError("请至少选择一项要导入的内容（恢复连接配置或导入账号）。")
+
+            effective_config, config_summary = _compare_backup_config(
+                self._config, imported_config, keep_existing_api_key_if_empty,
+                restore_config, bool(backup.get("secrets_redacted", False)),
+            )
+            report: dict[str, Any] = {
+                "preview": preview,
+                "added": 0,
+                "overwritten": 0,
+                "skipped": 0,
+                "duplicates": [],
+                "blocked": [],
+                "scope": "all" if has_accounts else "config",
+                "has_config": True,
+                "has_accounts": has_accounts,
+                "incoming_account_count": len(raw_accounts),
+                "will_restore_config": restore_config,
+                "will_import_accounts": will_import_accounts,
+                "config_summary": config_summary,
+            }
+            candidate = self._accounts
+            if will_import_accounts:
+                try:
+                    incoming = [_parse_backup_account(entry) for entry in raw_accounts]
+                except ValueError as exc:
+                    raise ValueError(_INVALID_BACKUP_FIELDS) from exc
+                candidate = self._accounts.copy()
+                ids = {item.id for item in candidate}
+                by_email = {item.email.casefold(): idx for idx, item in reversed(list(enumerate(candidate)))}
+                for item in incoming:
+                    email = item.email.casefold()
+                    if email in by_email:
+                        report["duplicates"].append(item.email)
+                        if strategy == "skip":
                             report["skipped"] += 1
                             continue
-                        candidate[index] = item.model_copy(update={"id": existing.id})
-                        report["overwritten"] += 1
-                        continue
-                if item.id in ids or not item.id:
-                    item.id = uuid.uuid4().hex
-                ids.add(item.id)
-                by_email.setdefault(email, len(candidate))
-                candidate.append(item)
-                report["added"] += 1
+                        if strategy == "overwrite":
+                            index = by_email[email]
+                            existing = candidate[index]
+                            if existing.id in pending_ids or (
+                                existing.run_result and existing.run_result.status == "reconcile_required"
+                            ):
+                                report["blocked"].append(existing.email)
+                                report["skipped"] += 1
+                                continue
+                            candidate[index] = item.model_copy(update={"id": existing.id})
+                            report["overwritten"] += 1
+                            continue
+                    if item.id in ids or not item.id:
+                        item.id = uuid.uuid4().hex
+                    ids.add(item.id)
+                    by_email.setdefault(email, len(candidate))
+                    candidate.append(item)
+                    report["added"] += 1
             if not preview:
-                self._save(imported_config if restore_config else self._config, candidate)
+                self._save(effective_config if restore_config else self._config, candidate)
             return report
 
     def get_config(self) -> Sub2APIConfig:

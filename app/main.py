@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 from typing import Any, Literal, Optional
@@ -18,6 +19,7 @@ from app.models import (
     AccountUpdateRequest,
     BatchImportRequest,
     DeleteBannedAccountsRequest,
+    ExportScope,
     ImportStorageRequest,
     ManualCallbackRequest,
     RecoverStorageRequest,
@@ -118,10 +120,15 @@ def create_app(
         return {"ok": True, **recovered}
 
     @application.get("/api/storage/export")
-    async def export_storage() -> JSONResponse:
-        backup = await state_store.run(state_store.export_state)
+    async def export_storage(scope: ExportScope = "all", include_secrets: bool = True) -> JSONResponse:
+        try:
+            backup = await state_store.run(state_store.export_state, scope, include_secrets)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        prefix = "sub2api-helper-config" if scope == "config" else "sub2api-helper-backup"
+        stamp = datetime.now(timezone.utc).astimezone().strftime("%Y%m%d-%H%M%S")
         return JSONResponse(backup, headers={
-            "Content-Disposition": 'attachment; filename="sub2api-helper-backup.json"',
+            "Content-Disposition": f'attachment; filename="{prefix}-{stamp}.json"',
             "Cache-Control": "no-store",
         })
 
@@ -132,7 +139,8 @@ def create_app(
                 pending_ids = set(runner.get_status()["pending_saves"])
                 return await state_store.run(
                     state_store.import_state, payload.backup, payload.strategy, payload.preview,
-                    payload.restore_config, pending_ids,
+                    payload.restore_config, pending_ids, payload.import_accounts,
+                    payload.keep_existing_api_key_if_empty,
                 )
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc

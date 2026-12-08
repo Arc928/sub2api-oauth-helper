@@ -16,9 +16,44 @@ const state = {
   logCursor: 0,
   logEvents: [],
   connectionResults: {},
+  testedConfig: "",
+  backupFileInfo: null,
+  backupLastFileInfo: null,
+  backupPrevRestoreConfig: null,
+  backupLoadedFile: null,
+  backupPayload: null,
+  backupBusy: false,
+  backupReadSeq: 0,
+  backupPreviewSeq: 0,
+  backupExportPrevScope: "config",
+  backupConfigIncludeSecrets: false,
   reconcileMessages: new Map(),
   deleteBannedIds: [],
 };
+
+const CONFIG_FIELDS = new Set([
+  "base_url",
+  "auth_mode",
+  "api_key",
+  "default_group_ids",
+  "default_proxy_id",
+  "default_concurrency",
+  "default_priority",
+  "enable_schedulable_after_reauth",
+  "auto_fill_credentials",
+  "auto_confirm_workspace_consent",
+  "local_browser_proxy",
+]);
+
+const API_KEY_ACTION_INFO = {
+  unchanged: { text: "保持不变", cls: "" },
+  kept_existing: { text: "导入文件密钥为空，将保留本地现有密钥", cls: "is-ok" },
+  set: { text: "将设置新的管理员密钥 / Token（已脱敏展示）", cls: "" },
+  updated: { text: "将更新管理员密钥 / Token（已脱敏展示）", cls: "" },
+  cleared: { text: "警告：导入文件密钥为空且未勾选保留，将清空本地现有管理员密钥 / Token", cls: "is-warn" },
+};
+
+const SAFE_REDACTED_VALUES = new Set(["已设置", "未设置", "已设置（将更新）", "未设置（将清空）"]);
 
 const $ = (id) => document.getElementById(id);
 
@@ -105,11 +140,585 @@ function parseGroupIdsRaw(raw) {
 }
 
 function getSelectedGroupIds() {
-  const checked = Array.from(document.querySelectorAll(".cfg-group-cb:checked"))
+  const checked = Array.from(document.querySelectorAll?.(".cfg-group-cb:checked") || [])
     .map((cb) => parseInt(cb.value, 10))
     .filter((n) => Number.isFinite(n) && n > 0);
-  const manual = parseGroupIdsRaw($("cfg-group-ids-raw").value);
+  const manual = parseGroupIdsRaw($("cfg-group-ids-raw")?.value);
   return Array.from(new Set([...checked, ...manual]));
+}
+
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function normalizeBaseUrl(url) {
+  return String(url ?? "").trim().replace(/\/+$/, "");
+}
+
+function uniquePositiveIds(ids) {
+  return Array.from(
+    new Set(
+      (Array.isArray(ids) ? ids : [])
+        .map((n) => Number(n))
+        .filter((n) => Number.isSafeInteger(n) && n > 0),
+    ),
+  );
+}
+
+function inspectBackupPayload(raw) {
+  if (!isPlainObject(raw)) {
+    return { ok: false, error: "备份文件格式无效：根节点必须是 JSON 对象。" };
+  }
+  const hasOwn = (key) => Object.prototype.hasOwnProperty.call(raw, key);
+  if (hasOwn("version") && (!Number.isInteger(raw.version) || raw.version !== 1)) {
+    return { ok: false, error: "不支持此备份版本：仅支持 version 为 1 的备份文件。" };
+  }
+  if (hasOwn("scope") && raw.scope !== "all" && raw.scope !== "config") {
+    return { ok: false, error: "不支持此备份范围：scope 仅支持 all 或 config。" };
+  }
+
+  if (hasOwn("config")) {
+    const hasAccounts = raw.accounts !== undefined && raw.accounts !== null;
+    if (hasAccounts && raw.scope === "config") {
+      return { ok: false, error: "备份格式冲突：纯配置备份不应包含账号列表。" };
+    }
+    if (!hasAccounts && raw.scope === "all") {
+      return { ok: false, error: "备份格式冲突：完整备份缺少账号列表。" };
+    }
+    if (!isPlainObject(raw.config)) {
+      return { ok: false, error: "备份文件格式无效：config 字段必须是 JSON 对象。" };
+    }
+    if (hasAccounts && !Array.isArray(raw.accounts)) {
+      return { ok: false, error: "备份文件格式无效：accounts 字段必须是数组。" };
+    }
+    const hasApiKey = typeof raw.config.api_key === "string" && raw.config.api_key.trim().length > 0;
+    const secretsRedacted = Boolean(raw.secrets_redacted);
+    if (hasAccounts) {
+      const accountCount = raw.accounts.length;
+      return {
+        ok: true,
+        scope: "all",
+        label: `完整备份（含 ${accountCount} 个账号）`,
+        accountCount,
+        hasApiKey,
+        secretsRedacted,
+        isBare: false,
+        error: "",
+      };
+    }
+    const label = hasApiKey
+      ? "纯配置（含密钥）"
+      : secretsRedacted
+        ? "纯配置（已脱敏）"
+        : "纯配置（无密钥）";
+    return {
+      ok: true,
+      scope: "config",
+      label,
+      accountCount: 0,
+      hasApiKey,
+      secretsRedacted,
+      isBare: false,
+      error: "",
+    };
+  }
+
+  const keys = Object.keys(raw);
+  if (!keys.length) {
+    return { ok: false, error: "备份文件为空对象：需包含 config（可选 accounts）或有效的连接配置对象。" };
+  }
+  if (keys.every((key) => CONFIG_FIELDS.has(key))) {
+    const hasApiKey = typeof raw.api_key === "string" && raw.api_key.trim().length > 0;
+    return {
+      ok: true,
+      scope: "config",
+      label: hasApiKey ? "纯配置对象（含密钥）" : "纯配置对象（无密钥）",
+      accountCount: 0,
+      hasApiKey,
+      secretsRedacted: false,
+      isBare: true,
+      error: "",
+    };
+  }
+  const unknown = keys.filter((key) => !CONFIG_FIELDS.has(key));
+  const suffix = unknown.length > 4 ? " 等" : "";
+  return {
+    ok: false,
+    error: `备份文件格式无效：包含未识别字段（${unknown.slice(0, 4).join("、")}${suffix}），需包含 config 或有效的连接配置对象。`,
+  };
+}
+
+function hasUnsavedConfigChanges() {
+  const cfg = state.config;
+  if (!cfg) return false;
+  const current = buildConfigPayload();
+  const savedGroups = uniquePositiveIds(cfg.default_group_ids);
+  const currentGroups = uniquePositiveIds(current.default_group_ids);
+  const groupsChanged =
+    savedGroups.length !== currentGroups.length ||
+    savedGroups.some((id, idx) => id !== currentGroups[idx]);
+  const savedProxy = cfg.default_proxy_id ? Number(cfg.default_proxy_id) : null;
+  return (
+    normalizeBaseUrl(current.base_url) !== normalizeBaseUrl(cfg.base_url) ||
+    current.auth_mode !== (cfg.auth_mode || "api_key") ||
+    current.api_key !== String(cfg.api_key ?? "").trim() ||
+    groupsChanged ||
+    current.default_proxy_id !== savedProxy ||
+    current.default_concurrency !== (cfg.default_concurrency ?? 3) ||
+    current.default_priority !== (cfg.default_priority ?? 50) ||
+    current.enable_schedulable_after_reauth !== (cfg.enable_schedulable_after_reauth !== false) ||
+    current.auto_fill_credentials !== (cfg.auto_fill_credentials !== false) ||
+    current.auto_confirm_workspace_consent !== (cfg.auto_confirm_workspace_consent !== false) ||
+    current.local_browser_proxy !== String(cfg.local_browser_proxy ?? "").trim()
+  );
+}
+
+function updateBackupUnsavedHint() {
+  const hint = $("backup-unsaved-hint");
+  if (!hint) return;
+  const dirty = hasUnsavedConfigChanges();
+  hint.classList.toggle("hidden", !dirty);
+  hint.textContent = dirty
+    ? "当前配置表单有未保存修改，导出将使用最近一次已保存的本地配置。"
+    : "";
+}
+
+function syncBackupExportLink() {
+  const scopeEl = $("backup-export-scope");
+  const secretsEl = $("backup-export-include-secrets");
+  const linkEl = $("backup-export");
+  const hintEl = $("backup-export-hint");
+  const scope = scopeEl?.value === "all" ? "all" : "config";
+
+  let includeSecrets = false;
+  if (scope === "all") {
+    if (state.backupExportPrevScope === "config" && secretsEl) {
+      state.backupConfigIncludeSecrets = Boolean(secretsEl.checked);
+    }
+    if (secretsEl) {
+      secretsEl.checked = true;
+      secretsEl.disabled = true;
+    }
+    state.backupExportPrevScope = "all";
+    includeSecrets = true;
+  } else {
+    if (secretsEl) {
+      if (state.backupExportPrevScope === "all") {
+        secretsEl.checked = state.backupConfigIncludeSecrets;
+      } else {
+        state.backupConfigIncludeSecrets = Boolean(secretsEl.checked);
+      }
+      secretsEl.disabled = false;
+      includeSecrets = Boolean(secretsEl.checked);
+    }
+    state.backupExportPrevScope = "config";
+  }
+
+  const url = `/api/storage/export?scope=${scope}&include_secrets=${includeSecrets ? "true" : "false"}`;
+  if (linkEl) {
+    linkEl.href = url;
+    linkEl.textContent =
+      scope === "all"
+        ? "导出完整备份 JSON（含凭据）"
+        : includeSecrets
+          ? "导出配置 JSON（含明文密钥）"
+          : "导出配置 JSON（脱敏）";
+  }
+  if (hintEl) {
+    hintEl.textContent =
+      scope === "all"
+        ? "完整备份包含连接配置、明文管理员密钥及所有账号密码与 2FA 密钥，不支持脱敏导出，请妥善保管。"
+        : includeSecrets
+          ? "将包含明文管理员密钥 / Token（不含账号密码与 2FA），请勿上传或分享至公开位置。"
+          : "仅导出中转站地址、鉴权方式与默认策略，管理员密钥 / Token 将置空脱敏，不含账号密码与 2FA。";
+  }
+}
+
+function updateBackupFileBadge(text, pillClass = "pill-neutral", hidden = false) {
+  const badge = $("backup-file-badge");
+  if (!badge) return;
+  const shouldHide = hidden || !text;
+  badge.textContent = text || "";
+  badge.className = `pill ${pillClass}` + (shouldHide ? " hidden" : "");
+  badge.classList?.toggle("hidden", shouldHide);
+}
+
+function clearBackupPreviewState(clearMsg = true) {
+  state.backupPreviewSeq++;
+  state.backupPayload = null;
+  const importBtn = $("backup-import");
+  if (importBtn) importBtn.classList.add("hidden");
+  const panel = $("backup-preview-panel");
+  if (panel) {
+    panel.classList.add("hidden");
+    panel.innerHTML = "";
+  }
+  if (clearMsg) setMsg("backup-msg", "");
+}
+
+function syncBackupImportOptions({ applyFileDefaults = false } = {}) {
+  const info = state.backupFileInfo;
+  const prevInfo = state.backupLastFileInfo;
+  const isNewInfo = info !== prevInfo;
+  const isPureConfig = Boolean(info?.ok && info.scope === "config");
+  const wasPureConfig = Boolean(prevInfo?.ok && prevInfo.scope === "config");
+  const isFullBackup = Boolean(info?.ok && info.scope === "all");
+
+  const configCb = $("backup-config");
+  const keepKeyCb = $("backup-keep-api-key");
+  const importAccountsCb = $("backup-import-accounts");
+  const strategyEl = $("backup-strategy");
+
+  if (isPureConfig && (applyFileDefaults || isNewInfo)) {
+    if (!wasPureConfig && state.backupPrevRestoreConfig === null) {
+      state.backupPrevRestoreConfig = Boolean(configCb?.checked);
+    }
+    if (configCb) configCb.checked = true;
+    if (importAccountsCb) importAccountsCb.checked = false;
+  } else if (!isPureConfig && isNewInfo && wasPureConfig) {
+    if (state.backupPrevRestoreConfig !== null) {
+      if (configCb) configCb.checked = state.backupPrevRestoreConfig;
+      state.backupPrevRestoreConfig = null;
+    }
+    if (importAccountsCb) importAccountsCb.checked = true;
+  } else if (isFullBackup && applyFileDefaults) {
+    if (importAccountsCb) importAccountsCb.checked = true;
+  }
+  state.backupLastFileInfo = info;
+
+  if (isPureConfig) {
+    if (importAccountsCb) {
+      importAccountsCb.checked = false;
+      importAccountsCb.disabled = true;
+    }
+    if (strategyEl) strategyEl.disabled = true;
+  } else {
+    if (importAccountsCb) importAccountsCb.disabled = false;
+    if (strategyEl) strategyEl.disabled = !importAccountsCb?.checked;
+  }
+  if (keepKeyCb) keepKeyCb.disabled = !configCb?.checked;
+
+  const locked = Boolean(state.storage?.load_error || state.job?.running || state.backupBusy);
+  if ($("backup-preview")) $("backup-preview").disabled = locked;
+  if ($("backup-import")) $("backup-import").disabled = locked;
+}
+
+function formatConfigDiffValue(field, value, redacted = false) {
+  if (field === "api_key" || redacted) {
+    return SAFE_REDACTED_VALUES.has(value) ? value : value ? "已设置（已脱敏）" : "未设置";
+  }
+  if (field === "auth_mode") {
+    if (value === "api_key") return "Admin API Key (x-api-key)";
+    if (value === "bearer") return "管理员 JWT (Bearer Token)";
+  }
+  if (typeof value === "boolean") return value ? "开启" : "关闭";
+  if (Array.isArray(value)) return value.length ? value.join(", ") : "空";
+  if (value === null || value === undefined || value === "") return "未设置";
+  return String(value);
+}
+
+function formatBackupSummaryMessage(result, isPreview) {
+  const parts = [isPreview ? "预览完成" : "导入完成"];
+  if (result.will_restore_config) {
+    const changes = result.config_summary?.changes || [];
+    parts.push(
+      result.config_summary?.changed
+        ? `${isPreview ? "将" : "已"}恢复配置（${changes.length} 项变更）`
+        : "配置无变更",
+    );
+  }
+  if (result.will_import_accounts) {
+    parts.push(`新增 ${result.added ?? 0}`);
+    parts.push(`覆盖 ${result.overwritten ?? 0}`);
+    parts.push(`跳过 ${result.skipped ?? 0}`);
+    if (result.blocked?.length) {
+      parts.push(`待处理账号跳过 ${result.blocked.length}`);
+    }
+  } else if (result.has_accounts) {
+    parts.push(`跳过账号导入（${result.incoming_account_count ?? 0} 个）`);
+  }
+  return parts.join(" · ");
+}
+
+function renderBackupPreview(result) {
+  const panel = $("backup-preview-panel");
+  if (!panel) return;
+  if (!result) {
+    panel.classList.add("hidden");
+    panel.innerHTML = "";
+    return;
+  }
+
+  const sections = [];
+  const cfgSummary = result.config_summary || {};
+  const changes = Array.isArray(cfgSummary.changes) ? cfgSummary.changes : [];
+  const cfgBadge = !result.will_restore_config
+    ? '<span class="pill pill-neutral">本次不恢复</span>'
+    : cfgSummary.changed
+      ? `<span class="pill pill-info">${changes.length} 项变更</span>`
+      : '<span class="pill pill-success">无变更</span>';
+
+  let cfgBody = "";
+  if (result.will_restore_config) {
+    const actionKey = cfgSummary.api_key_action || "unchanged";
+    const actionInfo = API_KEY_ACTION_INFO[actionKey] || { text: "保持不变", cls: "" };
+    const redactedTag = cfgSummary.secrets_redacted
+      ? '<span class="pill pill-neutral">脱敏文件</span>'
+      : "";
+    cfgBody += `<div class="backup-key-note ${actionInfo.cls}"><span>密钥处理：${escapeHtml(actionInfo.text)}</span>${redactedTag}</div>`;
+    if (cfgSummary.connection_changed) {
+      cfgBody += '<p class="backup-preview-note">连接参数将变更，导入后会清空已加载的分组/代理缓存，请重新测试连接。</p>';
+    }
+    if (changes.length) {
+      const itemsHtml = changes
+        .map((change) => {
+          const isRedacted = change.field === "api_key" || Boolean(change.redacted);
+          const isCleared = change.field === "api_key" && actionKey === "cleared";
+          const beforeText = formatConfigDiffValue(change.field, change.before, isRedacted);
+          const afterText = formatConfigDiffValue(change.field, change.after, isRedacted);
+          return `<li class="backup-diff-item${isCleared ? " is-warn" : ""}">
+            <span class="backup-diff-label">${escapeHtml(change.label || change.field)}</span>
+            <span class="backup-diff-values mono">
+              <span class="diff-before">${escapeHtml(beforeText)}</span>
+              <span class="diff-arrow" aria-hidden="true">→</span>
+              <span class="diff-after">${escapeHtml(afterText)}</span>
+            </span>
+          </li>`;
+        })
+        .join("");
+      cfgBody += `<ul class="backup-diff-list">${itemsHtml}</ul>`;
+    } else {
+      cfgBody += '<p class="backup-preview-empty">与当前已保存配置一致，无字段变更。</p>';
+    }
+  } else {
+    cfgBody = '<p class="backup-preview-empty">未勾选「恢复连接与默认配置」，本地配置将保持不变。</p>';
+  }
+
+  sections.push(`<div class="backup-preview-section">
+    <div class="backup-preview-head"><span>连接与默认配置</span>${cfgBadge}</div>
+    ${cfgBody}
+  </div>`);
+
+  if (result.has_accounts) {
+    const total = Number(result.incoming_account_count ?? 0);
+    const duplicates = Array.isArray(result.duplicates) ? result.duplicates : [];
+    const blocked = Array.isArray(result.blocked) ? result.blocked : [];
+    const acctBadge = result.will_import_accounts
+      ? `<span class="pill pill-info">共 ${total} 个</span>`
+      : '<span class="pill pill-neutral">已跳过</span>';
+    let acctBody = "";
+    if (result.will_import_accounts) {
+      acctBody += `<div class="backup-stats-row mono">
+        <span class="backup-stat-chip">总计 ${total}</span>
+        <span class="backup-stat-chip ok">新增 ${Number(result.added ?? 0)}</span>
+        <span class="backup-stat-chip${result.overwritten ? " warn" : ""}">覆盖 ${Number(result.overwritten ?? 0)}</span>
+        <span class="backup-stat-chip">跳过 ${Number(result.skipped ?? 0)}</span>
+      </div>`;
+      if (duplicates.length) {
+        acctBody += `<div class="backup-preview-list"><strong>重复邮箱（${duplicates.length}）：</strong><span class="mono">${duplicates.map((email) => escapeHtml(email)).join("、")}</span></div>`;
+      }
+      if (blocked.length) {
+        acctBody += `<div class="backup-preview-list is-warn"><strong>待处理受保护账号（已跳过 ${blocked.length}）：</strong><span class="mono">${blocked.map((email) => escapeHtml(email)).join("、")}</span></div>`;
+      }
+    } else {
+      acctBody = `<p class="backup-preview-empty">本次跳过账号导入（文件内含 ${total} 个账号）</p>`;
+    }
+    sections.push(`<div class="backup-preview-section">
+      <div class="backup-preview-head"><span>账号队列</span>${acctBadge}</div>
+      ${acctBody}
+    </div>`);
+  }
+
+  panel.innerHTML = sections.join("");
+  panel.classList.remove("hidden");
+}
+
+function resetConnectionCache() {
+  state.connectionResults = {};
+  state.groups = [];
+  state.proxies = [];
+  state.sub2apiAccounts = [];
+  state.testedConfig = "";
+  const resultsEl = $("connection-results");
+  if (resultsEl) resultsEl.innerHTML = "";
+  renderSub2APIAccountDatalist();
+  setConnPill("未测试连接", "pill-neutral");
+}
+
+function openConfigBackupPanel() {
+  const details = $("backup-details");
+  if (details) details.open = true;
+  const scopeEl = $("backup-export-scope");
+  if (scopeEl) scopeEl.value = "config";
+  syncBackupExportLink();
+  updateBackupUnsavedHint();
+  details?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
+}
+
+async function readBackupJsonFile(file) {
+  let text;
+  try {
+    text = await file.text();
+  } catch {
+    return { ok: false, error: "无法读取所选文件，请重新选择后重试。", badge: "读取失败" };
+  }
+  try {
+    return { ok: true, data: JSON.parse(text) };
+  } catch {
+    return { ok: false, error: "无法解析 JSON 文件，请检查文件内容是否为有效的 JSON 格式。", badge: "JSON 无效" };
+  }
+}
+
+async function handleBackupFileChange() {
+  const seq = ++state.backupReadSeq;
+  clearBackupPreviewState();
+  const file = $("backup-file")?.files?.[0];
+  if (!file) {
+    state.backupFileInfo = null;
+    state.backupLoadedFile = null;
+    updateBackupFileBadge("", "pill-neutral", true);
+    syncBackupImportOptions();
+    return;
+  }
+
+  updateBackupFileBadge("识别中…", "pill-neutral", false);
+  const parsed = await readBackupJsonFile(file);
+  if (seq !== state.backupReadSeq) return;
+  if (!parsed.ok) {
+    state.backupFileInfo = null;
+    state.backupLoadedFile = file;
+    updateBackupFileBadge(parsed.badge, "pill-danger", false);
+    setMsg("backup-msg", parsed.error, true);
+    syncBackupImportOptions();
+    return;
+  }
+
+  const info = inspectBackupPayload(parsed.data);
+  state.backupFileInfo = info;
+  state.backupLoadedFile = file;
+  if (!info.ok) {
+    updateBackupFileBadge("格式无效", "pill-danger", false);
+    setMsg("backup-msg", info.error, true);
+    syncBackupImportOptions();
+    return;
+  }
+  updateBackupFileBadge(info.label, info.scope === "all" ? "pill-info" : "pill-success", false);
+  setMsg("backup-msg", "");
+  syncBackupImportOptions({ applyFileDefaults: true });
+}
+
+async function previewBackupImport() {
+  if (state.backupBusy || state.storage?.load_error || state.job?.running) return;
+  const file = $("backup-file")?.files?.[0];
+  if (!file) {
+    clearBackupPreviewState(false);
+    setMsg("backup-msg", "请先选择一个 JSON 备份或配置文件。", true);
+    return;
+  }
+
+  const readSeq = state.backupReadSeq;
+  const previewSeq = ++state.backupPreviewSeq;
+  state.backupBusy = true;
+  syncBackupImportOptions();
+  try {
+    const parsed = await readBackupJsonFile(file);
+    if (readSeq !== state.backupReadSeq || previewSeq !== state.backupPreviewSeq) return;
+    if (!parsed.ok) {
+      clearBackupPreviewState(false);
+      state.backupFileInfo = null;
+      state.backupLoadedFile = file;
+      updateBackupFileBadge(parsed.badge, "pill-danger", false);
+      setMsg("backup-msg", parsed.error, true);
+      return;
+    }
+
+    const info = inspectBackupPayload(parsed.data);
+    if (state.backupLoadedFile !== file) {
+      state.backupFileInfo = info;
+      state.backupLoadedFile = file;
+      if (info.ok) {
+        updateBackupFileBadge(info.label, info.scope === "all" ? "pill-info" : "pill-success", false);
+      } else {
+        updateBackupFileBadge("格式无效", "pill-danger", false);
+      }
+      syncBackupImportOptions();
+    }
+    if (!info.ok) {
+      clearBackupPreviewState(false);
+      setMsg("backup-msg", info.error, true);
+      return;
+    }
+
+    const payload = {
+      backup: parsed.data,
+      strategy: $("backup-strategy")?.value || "skip",
+      restore_config: Boolean($("backup-config")?.checked),
+      import_accounts: Boolean($("backup-import-accounts")?.checked),
+      keep_existing_api_key_if_empty: Boolean($("backup-keep-api-key")?.checked),
+    };
+    const result = await apiFetch("/api/storage/import", {
+      method: "POST",
+      body: JSON.stringify({ ...payload, preview: true }),
+    });
+    if (readSeq !== state.backupReadSeq || previewSeq !== state.backupPreviewSeq) return;
+    state.backupPayload = payload;
+    renderBackupPreview(result);
+    $("backup-import")?.classList.remove("hidden");
+    setMsg("backup-msg", formatBackupSummaryMessage(result, true));
+  } catch (err) {
+    if (readSeq !== state.backupReadSeq || previewSeq !== state.backupPreviewSeq) return;
+    clearBackupPreviewState(false);
+    setMsg("backup-msg", err.message, true);
+  } finally {
+    state.backupBusy = false;
+    syncBackupImportOptions();
+  }
+}
+
+async function confirmBackupImport() {
+  if (!state.backupPayload || state.backupBusy || state.storage?.load_error || state.job?.running) return;
+  const payload = state.backupPayload;
+  state.backupBusy = true;
+  syncBackupImportOptions();
+  try {
+    const result = await apiFetch("/api/storage/import", {
+      method: "POST",
+      body: JSON.stringify({ ...payload, preview: false }),
+    });
+
+    state.backupReadSeq++;
+    state.backupFileInfo = null;
+    state.backupLoadedFile = null;
+    const fileInput = $("backup-file");
+    if (fileInput) fileInput.value = "";
+    updateBackupFileBadge("", "pill-neutral", true);
+    clearBackupPreviewState(false);
+
+    if (result.will_restore_config && result.config_summary?.connection_changed) {
+      resetConnectionCache();
+    }
+
+    const summary = formatBackupSummaryMessage(result, false);
+    try {
+      await refreshState();
+      const validIds = new Set(state.accounts.map((item) => item.id));
+      for (const id of Array.from(state.selectedIds)) {
+        if (!validIds.has(id)) state.selectedIds.delete(id);
+      }
+      updateSelectionControls();
+      setMsg("backup-msg", summary);
+      showToast(summary, "ok");
+    } catch (refreshErr) {
+      const warnMsg = `${summary}；但刷新页面状态失败：${refreshErr.message}，请手动刷新页面。`;
+      setMsg("backup-msg", warnMsg, true);
+      showToast(warnMsg, "warn");
+    }
+  } catch (err) {
+    setMsg("backup-msg", err.message, true);
+  } finally {
+    state.backupBusy = false;
+    syncBackupImportOptions();
+  }
 }
 
 function accountOutcome(entry) {
@@ -185,6 +794,7 @@ function renderConfig(cfg) {
 
   renderGroupChips();
   renderProxySelects(cfg.default_proxy_id ?? "");
+  updateBackupUnsavedHint();
 }
 
 function renderGroupChips(activeIds = new Set(state.config?.default_group_ids || [])) {
@@ -222,14 +832,16 @@ function renderProxySelects(defaultValue = $("cfg-default-proxy").value) {
       opts.push(`<option value="${escapeHtml(item.val)}">#${escapeHtml(item.val)}（列表未加载）</option>`);
     }
     item.el.innerHTML = opts.join("");
-    if (item.val !== null && item.val !== undefined && item.val !== "") {
-      item.el.value = String(item.val);
-    }
+    item.el.value =
+      item.val !== null && item.val !== undefined && item.val !== ""
+        ? String(item.val)
+        : "";
   }
 }
 
 function renderSub2APIAccountDatalist() {
   const dl = $("sub2api-accounts-datalist");
+  if (!dl) return;
   dl.innerHTML = state.sub2apiAccounts
     .map((a) => {
       const email = a?.extra?.email || a?.credentials?.email || a?.email || "";
@@ -580,6 +1192,7 @@ function renderJob(job) {
   const previousRun = state.job?.run_id;
   state.job = job;
   renderAccounts();
+  syncBackupImportOptions();
   if (!job) return;
 
   const stepInfo = jobStepInfo(job.step);
@@ -660,8 +1273,7 @@ function renderStorage(storage) {
   $("storage-recovery").querySelector('[data-storage-action="restore_backup"]').hidden = !storage?.backup_available;
   $("btn-save-config").disabled = blocked;
   $("backup-export").classList.toggle("hidden", blocked);
-  $("backup-preview").disabled = blocked;
-  $("backup-import").disabled = blocked;
+  syncBackupImportOptions();
   $("batch-import").disabled = blocked;
   $("single-form").querySelector('button[type="submit"]').disabled = blocked;
   $("batch-form").querySelector('button[type="submit"]').disabled = blocked;
@@ -736,19 +1348,21 @@ function ensurePolling(active) {
 }
 
 function buildConfigPayload() {
-  const proxyRaw = $("cfg-default-proxy").value;
+  const proxyRaw = $("cfg-default-proxy")?.value ?? "";
+  const concRaw = parseInt($("cfg-concurrency")?.value ?? "", 10);
+  const prioRaw = parseInt($("cfg-priority")?.value ?? "", 10);
   return {
-    base_url: $("cfg-base-url").value.trim(),
-    auth_mode: $("cfg-auth-mode").value,
-    api_key: $("cfg-api-key").value.trim(),
+    base_url: String($("cfg-base-url")?.value ?? "").trim(),
+    auth_mode: $("cfg-auth-mode")?.value || "api_key",
+    api_key: String($("cfg-api-key")?.value ?? "").trim(),
     default_group_ids: getSelectedGroupIds(),
     default_proxy_id: proxyRaw ? parseInt(proxyRaw, 10) : null,
-    default_concurrency: parseInt($("cfg-concurrency").value, 10) || 0,
-    default_priority: parseInt($("cfg-priority").value, 10) || 0,
-    enable_schedulable_after_reauth: $("cfg-enable-sched").checked,
-    auto_fill_credentials: $("cfg-auto-fill").checked,
-    auto_confirm_workspace_consent: $("cfg-auto-confirm-consent").checked,
-    local_browser_proxy: $("cfg-browser-proxy").value.trim(),
+    default_concurrency: Number.isFinite(concRaw) ? concRaw : 0,
+    default_priority: Number.isFinite(prioRaw) ? prioRaw : 0,
+    enable_schedulable_after_reauth: Boolean($("cfg-enable-sched")?.checked),
+    auto_fill_credentials: Boolean($("cfg-auto-fill")?.checked),
+    auto_confirm_workspace_consent: Boolean($("cfg-auto-confirm-consent")?.checked),
+    local_browser_proxy: String($("cfg-browser-proxy")?.value ?? "").trim(),
   };
 }
 
@@ -908,41 +1522,23 @@ function bindEvents() {
     }
   });
 
-  let backupPayload = null;
-  for (const id of ["backup-file", "backup-strategy", "backup-config"]) {
+  $("btn-open-config-backup")?.addEventListener("click", openConfigBackupPanel);
+  $("config-details")?.addEventListener("input", updateBackupUnsavedHint);
+  $("config-details")?.addEventListener("change", updateBackupUnsavedHint);
+
+  $("backup-export-scope").addEventListener("change", syncBackupExportLink);
+  $("backup-export-include-secrets").addEventListener("change", syncBackupExportLink);
+  $("backup-file").addEventListener("change", handleBackupFileChange);
+  for (const id of ["backup-strategy", "backup-config", "backup-import-accounts", "backup-keep-api-key"]) {
     $(id).addEventListener("change", () => {
-      backupPayload = null;
-      $("backup-import").classList.add("hidden");
-      $("backup-msg").textContent = "";
+      clearBackupPreviewState();
+      syncBackupImportOptions();
     });
   }
-  for (const [id, preview] of [["backup-preview", true], ["backup-import", false]]) {
-    $(id).addEventListener("click", async () => {
-      const button = $(id);
-      const file = $("backup-file").files[0];
-      if (!file || (!preview && !backupPayload)) return;
-      button.disabled = true;
-      try {
-        const payload = preview ? {
-          backup: JSON.parse(await file.text()), strategy: $("backup-strategy").value,
-          restore_config: $("backup-config").checked,
-        } : backupPayload;
-        const result = await apiFetch("/api/storage/import", {
-          method: "POST", body: JSON.stringify({ ...payload, preview }),
-        });
-        $("backup-msg").textContent = (preview ? "预览" : "已导入") +
-          " · 新增 " + result.added + " · 覆盖 " + result.overwritten + " · 跳过 " + result.skipped +
-          (result.blocked.length ? " · 待处理账号 " + result.blocked.join("、") : "");
-        backupPayload = preview ? payload : null;
-        $("backup-import").classList.toggle("hidden", !preview);
-        if (!preview) await refreshState();
-      } catch (err) {
-        $("backup-msg").textContent = err.message;
-      } finally {
-        button.disabled = !!state.storage?.load_error;
-      }
-    });
-  }
+  $("backup-preview").addEventListener("click", previewBackupImport);
+  $("backup-import").addEventListener("click", confirmBackupImport);
+  syncBackupExportLink();
+  syncBackupImportOptions();
 
   const dialog = $("resolve-dialog");
   $("resolve-cancel").addEventListener("click", () => dialog.close());
@@ -1028,7 +1624,6 @@ function bindEvents() {
     }
   });
 
-  let testedConfig = "";
   async function testConnection(resources) {
     const button = $("btn-test-conn");
     if (button.disabled) return;
@@ -1036,12 +1631,12 @@ function bindEvents() {
     const payload = buildConfigPayload();
     const config = { base_url: payload.base_url, auth_mode: payload.auth_mode, api_key: payload.api_key };
     const signature = JSON.stringify(config);
-    if (signature !== testedConfig) {
+    if (signature !== state.testedConfig) {
       state.connectionResults = {};
       state.groups = [];
       state.proxies = [];
       state.sub2apiAccounts = [];
-      testedConfig = signature;
+      state.testedConfig = signature;
     }
     setMsg("cfg-msg", "正在测试连接…");
     try {
