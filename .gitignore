@@ -4,3 +4,10 @@ __pycache__/
 *.pyc
 .pytest_cache/
 .DS_Store
+
+# Electron / Node
+node_modules/
+out/
+dist/
+release/
+*.tsbuildinfo

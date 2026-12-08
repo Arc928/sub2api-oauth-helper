@@ -1,0 +1,46 @@
+{
+  "name": "sub2api-oauth-helper",
+  "version": "0.1.0",
+  "description": "Local desktop helper for semi-automated OpenAI OAuth login and Sub2API credential writeback",
+  "private": true,
+  "main": "./out/main/index.js",
+  "scripts": {
+    "dev": "electron-vite dev",
+    "build": "electron-vite build",
+    "preview": "electron-vite preview",
+    "typecheck": "npm run typecheck:node && npm run typecheck:web",
+    "typecheck:node": "tsc --noEmit -p tsconfig.node.json",
+    "typecheck:web": "tsc --noEmit -p tsconfig.web.json",
+    "test": "vitest run",
+    "test:main": "vitest run --project main",
+    "test:renderer": "vitest run --project renderer",
+    "package:mac": "npm run build && electron-builder --mac --publish never",
+    "package:mac:dir": "npm run build && electron-builder --mac --dir --publish never",
+    "package:win": "npm run build && electron-builder --win --publish never"
+  },
+  "dependencies": {
+    "playwright-core": "^1.65.2",
+    "undici": "^8.14.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@testing-library/jest-dom": "^8.0.0",
+    "@testing-library/react": "^16.3.3",
+    "@testing-library/user-event": "^14.6.14",
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "clsx": "^2.1.1",
+    "electron": "^45.6.1",
+    "electron-builder": "^26.18.0",
+    "electron-vite": "^6.0.0",
+    "jsdom": "^31.0.1",
+    "lucide-react": "^1.89.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "typescript": "^5.8.3",
+    "vite": "^8.4.2",
+    "vitest": "^5.1.2"
+  }
+}

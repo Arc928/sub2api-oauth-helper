@@ -1,0 +1,37 @@
+appId: com.sub2api.oauthhelper
+productName: Sub2API OAuth Helper
+directories:
+  buildResources: build
+  output: release
+files:
+  - out/**/*
+  - package.json
+  - "!app/**"
+  - "!tests/**"
+  - "!test/**"
+  - "!src/**"
+  - "!.venv/**"
+  - "!data/**"
+asarUnpack:
+  - node_modules/playwright-core/**
+npmRebuild: false
+mac:
+  category: public.app-category.developer-tools
+  target:
+    - dmg
+    - zip
+  hardenedRuntime: false
+  gatekeeperAssess: false
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
