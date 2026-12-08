@@ -20,7 +20,7 @@
   },
   "include": [
     "electron.vite.config.ts",
-    "vitest.config.ts",
+    "vitest.config.mts",
     "src/shared/**/*",
     "src/main/**/*",
     "src/preload/**/*",

@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none">
+  <defs>
+    <!-- Deep obsidian studio tile -->
+    <linearGradient id="tileBg" x1="160" y1="88" x2="864" y2="936" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1f232c"/>
+      <stop offset="55%" stop-color="#12141a"/>
+      <stop offset="100%" stop-color="#0b0c10"/>
+    </linearGradient>
+
+    <!-- Warm radial top ambient glow -->
+    <radialGradient id="topGlow" cx="512" cy="210" r="560" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#df7d46" stop-opacity="0.28"/>
+      <stop offset="65%" stop-color="#df7d46" stop-opacity="0.05"/>
+      <stop offset="100%" stop-color="#df7d46" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Subtle inner highlight border -->
+    <linearGradient id="tileBorder" x1="512" y1="96" x2="512" y2="928" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.20"/>
+      <stop offset="40%" stop-color="#ffffff" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#df7d46" stop-opacity="0.16"/>
+    </linearGradient>
+
+    <!-- Copper-amber brand shield gradient -->
+    <linearGradient id="shieldGrad" x1="296" y1="240" x2="728" y2="796" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f2a270"/>
+      <stop offset="42%" stop-color="#df7d46"/>
+      <stop offset="100%" stop-color="#b95220"/>
+    </linearGradient>
+
+    <!-- Subtle shield sheen -->
+    <linearGradient id="shieldSheen" x1="512" y1="236" x2="512" y2="620" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Drop shadow under macOS tile -->
+    <filter id="tileShadow" x="32" y="48" width="960" height="960" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="22" stdDeviation="26" flood-color="#000000" flood-opacity="0.48"/>
+    </filter>
+
+    <!-- Soft warm glow under shield -->
+    <filter id="shieldGlow" x="200" y="180" width="624" height="704" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="18" stdDeviation="24" flood-color="#c4622d" flood-opacity="0.38"/>
+    </filter>
+  </defs>
+
+  <!-- Apple HIG proportioned rounded squircle canvas (832x832 centered in 1024x1024) -->
+  <g filter="url(#tileShadow)">
+    <rect x="96" y="96" width="832" height="832" rx="188" fill="url(#tileBg)"/>
+    <rect x="96" y="96" width="832" height="832" rx="188" fill="url(#topGlow)"/>
+    <rect x="102" y="102" width="820" height="820" rx="182" stroke="url(#tileBorder)" stroke-width="6"/>
+  </g>
+
+  <!-- Subtle precision inner frame ring -->
+  <rect x="148" y="148" width="728" height="728" rx="142" stroke="#ffffff" stroke-opacity="0.045" stroke-width="2"/>
+
+  <!-- Brand shield mark -->
+  <g filter="url(#shieldGlow)">
+    <path
+      d="M512 232L298 318V484C298 634 391 746 512 796C633 746 726 634 726 484V318L512 232Z"
+      fill="url(#shieldGrad)"
+    />
+    <path
+      d="M512 246L312 326V484C312 624 398 730 512 778C626 730 712 624 712 484V326L512 246Z"
+      stroke="url(#shieldSheen)"
+      stroke-width="8"
+    />
+  </g>
+
+  <!-- Inner dark inset cutout check mark for precision contrast -->
+  <path
+    d="M412 512L479 579L618 436"
+    stroke="#ffffff"
+    stroke-width="52"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+</svg>

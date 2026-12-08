@@ -1,42 +1,87 @@
-# Sub2API OpenAI OAuth 本地登录助手
+# Sub2API OpenAI OAuth Helper
 
-面向官方 `Wei-Shaw/sub2api`（兼容 `v0.2.26`+）的本地 Web 辅助工具：在本地填写或批量导入账号信息（邮箱、密码、2FA TOTP 密钥、可选代理与目标账号配置），手动触发单个或批量半自动 OAuth 登录，并自动将获取到的 OAuth 凭据回写到你的 Sub2API 中转站。
+面向官方 `Wei-Shaw/sub2api`（兼容 `v0.2.26`+）的本地桌面端辅助工具（Electron + TypeScript + React + `playwright-core`）：在本地维护或批量导入账号信息（邮箱、密码、2FA TOTP 密钥、可选代理与目标账号配置），手动触发单个或批量半自动 OAuth 登录，并自动将获取到的 OAuth 凭据回写到你的 Sub2API 中转站。
 
 ## 特性与安全边界
 
-- **本地运行、凭据不出本机**：服务端仅监听 `127.0.0.1:8787`，配置与账号数据保存在 `data/state.json`（权限 `0600`）。
-- **无后台自动扫描**：仅在你点击「测试连接并加载分组/代理」或主动触发某账号登录时，才请求 Sub2API。
-- **独立隔离、默认后台隐藏的真实 Chrome**：每个账号使用独立的临时 Playwright 浏览器上下文（不串号、不污染日常浏览器）。默认开启「后台静默登录（`headless_login`）」，启动常规有头 Chrome 后立即在后台隐藏（macOS 通过精确进程 PID 调用 AppKit 隐藏并恢复原前台应用焦点，Dock 栏仍会显示图标；其他平台或失败时降级为 CDP 最小化），正常自动流程不打断操作；也可在配置中关闭以始终前台显示，或在后台运行时点击控制台「显示 Chrome 窗口」随时拉到前台。
-- **合规人机边界与同页热切**：后台运行遇到 Cloudflare / 人机验证、邮箱验证码、未配置 2FA 密钥、需要手动确认的工作区/授权页，或表单提交/未知页面停留超时时，会自动暂停并**保留当前页面直接将 Chrome 窗口切到前台**（不重开浏览器、不重填表单、不重发邮箱验证码），由你手动完成；人机验证日志会附带脱敏的命中维度（`url`/`iframe`/`text`/`title`）。工作区与 OAuth 授权页默认保留当前选中的默认工作区并自动点击「继续」（可在配置中关闭改为手动选择），完成后自动拦截 `localhost:1455/auth/callback`（不占用本地 `1455` 端口）并回写 Sub2API。
+- **纯本地桌面应用、零端口暴露**：前后端通过 Electron 隔离 IPC 通信（`contextIsolation: true`、`nodeIntegration: false`、`sandbox: true`，主进程校验调用来源主框架），不再监听本地 HTTP 端口，也不占用 `localhost:1455` 端口。
+- **凭据不出本机**：配置、账号队列与中断批次状态以原子写方式保存在系统用户数据目录的 `state.json`（附带 `.bak` 备份；POSIX 平台文件权限 `0600`、目录 `0700`），可通过环境变量 `SUB2API_HELPER_DATA_PATH` 覆盖路径，或在应用左下角点击「打开数据目录」快速定位：
+  - macOS：`~/Library/Application Support/sub2api-oauth-helper/state.json`
+  - Windows：`%APPDATA%\sub2api-oauth-helper\state.json`
+- **无后台自动扫描**：仅在你点击「测试连接并加载分组/代理」或主动触发登录、核对、同步删除时请求 Sub2API。
+- **独立隔离、默认后台隐藏的真实 Chrome**：通过 `playwright-core` 启动本机真实 Chrome（`channel: "chrome"`，未安装时回退 Chromium），不随包内置 ~300 MB 浏览器。每个账号使用独立临时 `BrowserContext`（支持独立 HTTP/SOCKS 代理与鉴权）。默认开启「后台静默登录（`headless_login`）」：
+  - **macOS**：通过 CDP 获取 Chrome 主进程 PID，使用 AppKit（JXA）隐藏并恢复原前台应用焦点（Dock 栏仍会显示图标）。
+  - **Windows / 降级路径**：通过 CDP `Browser.setWindowBounds` 最小化与恢复窗口。
+  - 可在「连接与策略」关闭静默登录，或在任务运行中随时点击「显示 Chrome 窗口」拉至前台。
+- **合规人机边界与同页热切**：遇到 Cloudflare / Turnstile 人机验证、邮箱验证码、未配置 2FA 密钥、需手动确认的工作区/授权页、跳转至非 OpenAI 第一方域名的登录页（如第三方 SSO），或表单提交/未知页面停留超时时，会自动暂停并**保留当前页面直接切到前台**（不重开浏览器、不重填表单、不重发验证码）；人机验证日志附带脱敏命中维度（`url`/`iframe`/`text`/`title`）。已封禁账号在隐藏模式下直接中止并关闭浏览器，不打扰前台。
+- **写前落盘（WAL）与核对恢复**：`exchange-code`、`apply-oauth-credentials`、`create-openai-account` 与 `DELETE` 写请求**绝不自动重试**；响应丢失或 HTTP `5xx`/`408` 转入 `reconcile_required`，支持基于 `oauth_helper_operation_id` 自动核对或人工确认。应用退出时优雅终止任务、关闭外部 Chrome 并将未完成项记为 `pending`，下次启动可一键「续跑未执行项」。
+- **桌面工作台 UI**：深/浅双主题（默认深色 Obsidian 风格），左侧导航栏区分四个视图：**工作台**（5 格 KPI + 账号队列 + 侧边实时登入控制台）、**录入账号**（单个添加 / 批量粘贴预览）、**连接与策略**（分组 Chips + 2×2 行为开关 + 按资源单独重试）、**配置与备份**（原生文件对话框导出/导入 + 拖拽 JSON）。
 
-## 快速启动
+## 环境要求
+
+- **Node.js** `>= 22`（推荐 Node 24）
+- **Google Chrome**（本机已安装；若未安装，可执行 `npx playwright-core install chromium`）
+
+## 开发与构建
 
 ```bash
-cd sub2api-oauth-helper
-uv sync --python 3.12
-./start.sh
+# 安装依赖（playwright-core 默认不下载浏览器，环境变量作双保险）
+PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm ci
+
+# 启动开发模式（Electron + Vite HMR）
+npm run dev
+
+# 类型检查
+npm run typecheck
+
+# 运行全量单元测试（main + renderer）
+npm test
+# 也可单独运行：
+npm run test:main
+npm run test:renderer
+
+# 构建生产包（输出至 out/）
+npm run build
 ```
 
-打开浏览器访问 `http://127.0.0.1:8787`。
+## 打包安装包
 
-## 本地配置与备份导入导出
+产物输出至 `release/`（`playwright-core` 自动通过 `asarUnpack` 解包以支持拉起外部驱动）：
 
-页面顶部的「本地配置与备份」折叠卡（也可通过连接配置卡中的「导入 / 导出配置」快捷展开）支持将本地状态导出为 JSON 或从 JSON 预览并导入：
+```bash
+# macOS（.dmg + .zip；无 Apple 开发者签名证书时跳过自动签名）
+CSC_IDENTITY_AUTO_DISCOVERY=false npm run package:mac
 
-- **两种导出范围**：
-  - **仅连接与默认配置**（默认脱敏）：仅导出 Sub2API 地址、鉴权方式与默认策略，默认将 `api_key` 置空（`secrets_redacted: true`）；如需迁移密钥，可手动勾选「包含管理员密钥 / Token（明文）」。
-  - **完整备份（配置 + 账号）**：包含连接配置、明文管理员密钥以及全部账号密码与 2FA 密钥，不支持脱敏导出，请妥善保管导出文件，勿上传至公开仓库或聊天群。
-  - 若配置表单存在未保存修改，导出会使用最近一次已保存的本地配置，并在界面提示。
-- **支持的导入格式**：
-  - 完整备份 JSON（含 `config` 与 `accounts`）
-  - 纯配置包装 JSON（含 `config`，不含 `accounts`）
-  - 裸 `Sub2APIConfig` 配置对象（非空且字段均属于连接与默认配置）
-  - 旧版 `data/state.json`（兼容不含 `version` 字段的备份）
-- **预览与保护机制**：
-  - 导入前需先点击「预览导入」，确认配置字段差异与账号新增/覆盖/跳过统计后再执行；预览中管理员密钥全程脱敏，不展示明文。
-  - 默认勾选「导入文件密钥为空时保留本地现有密钥」，避免导入脱敏配置时误清空现有密钥；若取消勾选导致清空，预览会高亮警告。
-  - 账号重复邮箱支持 `skip`（跳过）、`overwrite`（覆盖首个同邮箱条目，受保护的待处理/待核对账号会自动跳过）与 `keep_both`（保留两份）三种策略。
-  - 任务运行中或本地状态损坏时禁止导入；若导入修改了连接参数，会自动清空旧的分组/代理缓存，提示重新测试连接。
-- **对应 API**：
-  - `GET /api/storage/export?scope=all|config&include_secrets=true|false`
-  - `POST /api/storage/import`
+# macOS 仅生成未打包的 .app 目录（快速冒烟）
+CSC_IDENTITY_AUTO_DISCOVERY=false npm run package:mac:dir
+
+# Windows（NSIS 安装包 + Portable 便携版，x64）
+CSC_IDENTITY_AUTO_DISCOVERY=false npm run package:win
+```
+
+> 仓库已内置 GitHub Actions 工作流（`.github/workflows/ci-release.yml`）：`main` 分支 push / PR 自动在 `macos-latest` 与 `windows-latest` 执行 `typecheck`、`test` 与 `build`；推送 `v*` 标签或手动触发 `workflow_dispatch` 将自动产出双端安装包。
+
+## 本地配置、备份与旧版迁移
+
+`state.json` 与备份 JSON 与旧版 Python Web 工具保持 **100% 字段兼容**。如果你此前使用过旧版 Python 版本，可在应用的「**配置与备份**」视图直接选择或拖入旧版导出的 JSON 或旧目录 `data/state.json` 预览并导入。
+
+- **两种导出范围**（调用系统原生保存对话框，原子写入）：
+  - **仅连接与默认配置**（默认脱敏）：将 `api_key` 置空（`secrets_redacted: true`）；如需迁移密钥，可手动勾选「包含管理员密钥 / Token（明文）」。
+  - **完整备份（配置 + 账号）**：包含连接配置、明文管理员密钥以及全部账号密码与 2FA 密钥，不支持脱敏导出，请妥善保管，勿上传至公开仓库或聊天群。
+  - 配置表单存在未保存修改时，界面会提示导出将使用最近一次已保存的配置。
+- **支持的导入格式**：完整备份 JSON、纯配置包装 JSON、裸 `Sub2APIConfig` 对象、以及不含 `version` 字段的旧版 `data/state.json`。
+- **预览与保护机制**：导入前需先「预览导入」；管理员密钥在差异预览中全程脱敏；默认勾选「导入文件密钥为空时保留本地现有密钥」；重复邮箱支持 `skip` / `overwrite`（自动跳过待补存与待核对账号）/ `keep_both`；任务运行中或本地状态损坏时禁止导入；连接参数变更后自动清空分组/代理缓存并提示重测连接。
+
+## 项目结构
+
+```text
+src/
+├── shared/      # main / preload / renderer 共享类型、IPC 通道常量与备份预检
+├── main/        # Electron 主进程：StateStore、Sub2APIClient、TOTP、windowControl、BrowserLogin、OAuthJobManager、IPC
+├── preload/     # contextBridge 强类型 window.oauthHelper 桥接
+└── renderer/    # React + TypeScript + Vite 桌面工作台 UI
+test/
+├── main/        # 主进程 Vitest 单元测试
+└── renderer/    # 渲染进程 Vitest + React Testing Library 测试
+build/           # 应用图标（icon.svg / icon.png / icon.icns / icon.ico）
+```

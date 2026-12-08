@@ -6,18 +6,17 @@ directories:
 files:
   - out/**/*
   - package.json
-  - "!app/**"
-  - "!tests/**"
   - "!test/**"
   - "!src/**"
-  - "!**/__pycache__/**"
-  - "!{pyproject.toml,uv.lock,start.sh}"
+  - "!build/**"
+  - "!.github/**"
   - "!.venv/**"
   - "!data/**"
 asarUnpack:
   - node_modules/playwright-core/**
 npmRebuild: false
 mac:
+  icon: build/icon.icns
   category: public.app-category.developer-tools
   target:
     - dmg
@@ -25,6 +24,7 @@ mac:
   hardenedRuntime: false
   gatekeeperAssess: false
 win:
+  icon: build/icon.ico
   target:
     - target: nsis
       arch:
