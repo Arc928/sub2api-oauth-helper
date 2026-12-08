@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import stat
 import tempfile
 import threading
 import uuid
@@ -132,7 +133,7 @@ class StorageLoadError(StorageError):
 
 
 class StateStore:
-    """Thread-safe local JSON state store with restrictive file permissions (0600)."""
+    """Thread-safe local JSON state store with 0600 file permissions on POSIX."""
 
     def __init__(self, file_path: Path | str = DEFAULT_DATA_PATH) -> None:
         self.file_path = Path(file_path)
@@ -234,23 +235,55 @@ class StateStore:
         else:
             self._backup_available = True
 
+    def _archive_unreadable_state(self) -> Path | None:
+        archive = self.file_path.with_name(f"{self.file_path.name}.unreadable.{uuid.uuid4().hex}")
+        try:
+            try:
+                if os.link in os.supports_follow_symlinks:
+                    os.link(self.file_path, archive, follow_symlinks=False)
+                    return archive
+                if not self.file_path.is_symlink():
+                    os.link(self.file_path, archive)
+                    return archive
+            except (FileNotFoundError, FileExistsError):
+                raise
+            except (NotImplementedError, OSError):
+                # Some filesystems cannot create hard links.
+                pass
+
+            source = self.file_path.lstat()
+            if stat.S_ISLNK(source.st_mode):
+                attributes = getattr(source, "st_file_attributes", 0)
+                archive.symlink_to(self.file_path.readlink(), target_is_directory=bool(
+                    attributes & stat.FILE_ATTRIBUTE_DIRECTORY
+                ))
+            elif stat.S_ISREG(source.st_mode):
+                with self.file_path.open("rb") as handle:
+                    # Check that the opened file is the same entry seen by lstat before reading it.
+                    if not os.path.samestat(source, os.fstat(handle.fileno())):
+                        raise OSError("状态文件在归档时已更改")
+                    content = handle.read()
+                self._atomic_write(archive, content)
+            else:
+                raise OSError("状态文件类型无法归档")
+        except FileNotFoundError:
+            if not os.path.lexists(self.file_path):
+                return None
+            raise
+        return archive
+
     def recover(self, action: str) -> dict[str, Any]:
         with self._lock:
             if not self._load_error:
                 raise StorageLoadError("当前状态正常，无需恢复或重置。")
-            archive = None
             try:
                 if action == "restore_backup":
                     config, accounts, batch = self._read(self.backup_path)
                 else:
                     config, accounts, batch = Sub2APIConfig(), [], None
-                archive = self.file_path.with_name(f"{self.file_path.name}.unreadable.{uuid.uuid4().hex}")
-                try:
-                    os.link(self.file_path, archive, follow_symlinks=False)
-                except FileNotFoundError:
-                    archive = None
+                archive = self._archive_unreadable_state()
                 self._atomic_write(self.file_path, self._encode(config, accounts, batch))
-            except (OSError, ValueError, KeyError) as exc:
+            except (OSError, NotImplementedError, ValueError, KeyError) as exc:
                 raise StorageError(f"恢复本地状态失败（{type(exc).__name__}），请检查状态文件和备份。") from exc
             self._config, self._accounts, self._batch = config, accounts, batch
             self._load_error = ""
