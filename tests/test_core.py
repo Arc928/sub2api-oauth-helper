@@ -400,6 +400,16 @@ def test_fastapi_routes(tmp_path: Path) -> None:
     assert state_res.status_code == 200
     assert len(state_res.json()["accounts"]) == 3
 
+    status_res = client.get("/api/jobs/status")
+    assert status_res.status_code == 200
+    status = status_res.json()
+    assert status["job"]["running"] is False
+    assert status["job"]["pending_entry_ids"] == []
+    accounts = {account["id"]: account for account in status["accounts"]}
+    assert len(accounts) == 3
+    assert accounts[entry_id]["display_name"] == "plus73"
+    assert len(accounts[entry_id]["totp_preview"]["code"]) == 6
+
     del_res = client.delete(f"/api/accounts/{entry_id}")
     assert del_res.status_code == 200
     assert client.delete(f"/api/accounts/{entry_id}").status_code == 404
@@ -419,6 +429,99 @@ def test_fastapi_routes(tmp_path: Path) -> None:
     )
     assert cfg_off.status_code == 200
     assert cfg_off.json()["config"]["auto_confirm_workspace_consent"] is False
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_job_status_tracks_queue_and_persisted_results(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cancel: bool,
+) -> None:
+    store = StateStore(tmp_path / "state.json")
+    store.update_config(Sub2APIConfig(base_url="https://sub2api.invalid", api_key="test-key"))
+    entries = store.add_accounts_batch([
+        AccountCreateRequest(email=f"account{i}@example.com", password="pw")
+        for i in range(1, 4)
+    ])
+    first, second, third = [entry.id for entry in entries]
+    store.record_run_result(first, status="error", message="上次执行失败")
+    runner = OAuthJobManager(store)
+    app = create_app(store=store, job_manager=runner)
+
+    async def run_queue() -> None:
+        second_started = asyncio.Event()
+        release_second = asyncio.Event()
+
+        async def process(entry: AccountEntry, _config: Sub2APIConfig) -> tuple[int, str]:
+            if entry.id == second:
+                second_started.set()
+                await release_second.wait()
+                if cancel:
+                    raise asyncio.CancelledError
+                raise RuntimeError("第二个账号失败")
+            if entry.id == first:
+                return 21, "第一个账号完成"
+            return 23, "第三个账号完成"
+
+        monkeypatch.setattr(runner, "_process_single", process)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver",
+        ) as client:
+            start = await client.post("/api/jobs/start", json={"entry_ids": [first, second, third]})
+            assert start.status_code == 200
+            started = start.json()
+            assert started["accounts"][0]["last_message"] == "上次执行失败"
+            start_job = started["job"]
+            assert start_job["running"] is True
+            assert start_job["current_entry_id"] == first
+            assert start_job["current_email"] == entries[0].email
+            assert start_job["current_index"] == 1
+            assert start_job["pending_entry_ids"] == [second, third]
+
+            await asyncio.wait_for(second_started.wait(), timeout=2)
+            pending = await client.get("/api/jobs/status")
+            assert pending.status_code == 200
+            snapshot = pending.json()
+            assert snapshot["job"]["running"] is True
+            assert snapshot["job"]["current_entry_id"] == second
+            assert snapshot["job"]["current_index"] == 2
+            assert snapshot["job"]["pending_entry_ids"] == [third]
+            assert snapshot["job"]["completed_count"] == 1
+            accounts = {account["id"]: account for account in snapshot["accounts"]}
+            assert accounts[first]["last_status"] == "success"
+            assert accounts[first]["last_message"] == "第一个账号完成"
+            assert accounts[first]["last_sub2api_account_id"] == 21
+            assert accounts[first]["last_run_at"]
+            assert accounts[third]["last_status"] == ""
+
+            if cancel:
+                response = await client.post("/api/jobs/cancel")
+                assert response.status_code == 200
+                assert response.json()["ok"] is True
+
+            release_second.set()
+            assert runner._task is not None
+            await asyncio.wait_for(runner._task, timeout=2)
+            final = (await client.get("/api/jobs/status")).json()
+            assert final["job"]["running"] is False
+            assert final["job"]["pending_entry_ids"] == []
+            accounts = {account["id"]: account for account in final["accounts"]}
+            assert accounts[first]["last_status"] == "success"
+            if cancel:
+                assert final["job"]["step"] == "cancelled"
+                assert accounts[second]["last_status"] == "cancelled"
+                assert accounts[second]["last_message"] == "已手动取消"
+                assert accounts[third]["last_status"] == ""
+            else:
+                assert final["job"]["step"] == "done"
+                assert final["job"]["completed_count"] == 2
+                assert final["job"]["failed_count"] == 1
+                assert accounts[second]["last_status"] == "error"
+                assert accounts[second]["last_message"] == "第二个账号失败"
+                assert accounts[third]["last_status"] == "success"
+                assert accounts[third]["last_message"] == "第三个账号完成"
+
+    asyncio.run(run_queue())
 
 
 class _FakeElement:

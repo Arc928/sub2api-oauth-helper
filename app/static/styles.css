@@ -807,6 +807,7 @@ textarea {
 .pill-warning { background: var(--warning-bg); color: var(--warning); }
 .pill-danger { background: var(--danger-bg); color: var(--danger); }
 .pill-info { background: rgba(224, 122, 71, 0.16); color: #f7b088; }
+.pill-queued { background: rgba(224, 122, 71, 0.09); color: var(--text-soft); }
 
 .inline-msg {
   font-size: 12.5px;
@@ -858,6 +859,11 @@ textarea {
 .acct-table tbody tr.row-running {
   background: rgba(224, 122, 71, 0.09);
   box-shadow: inset 3px 0 0 var(--primary);
+}
+
+.acct-table tbody tr.row-queued {
+  background: rgba(224, 122, 71, 0.035);
+  box-shadow: inset 3px 0 0 rgba(224, 122, 71, 0.28);
 }
 
 .acct-table tbody tr:last-child td {
@@ -995,6 +1001,14 @@ textarea {
   max-width: 195px;
   word-break: break-word;
   line-height: 1.35;
+}
+
+.status-time {
+  display: block;
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: 10.5px;
+  white-space: nowrap;
 }
 
 /* 右侧控制台 */

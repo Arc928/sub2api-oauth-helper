@@ -8,8 +8,10 @@ const state = {
   searchQuery: "",
   statusFilter: "all",
   job: null,
+  jobSync: Promise.resolve(),
   pollTimer: null,
   tickTimer: null,
+  accountRowsHtml: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -254,11 +256,13 @@ function renderAccounts() {
 
   const visible = getFilteredAccounts();
   const tbody = $("accounts-tbody");
-  const activeEntryId = state.job?.running ? state.job.current_entry_id : "";
+  const job = state.job?.running ? state.job : null;
+  const pendingIds = new Set(job?.pending_entry_ids);
 
+  let rowsHtml;
   if (!visible.length) {
     const isFiltering = state.accounts.length > 0;
-    tbody.innerHTML = `<tr>
+    rowsHtml = `<tr>
       <td colspan="5" class="empty-cell">
         <div class="empty-state">
           <svg viewBox="0 0 48 48" width="38" height="38" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
@@ -270,82 +274,119 @@ function renderAccounts() {
         </div>
       </td>
     </tr>`;
-    updateSelectionControls();
-    return;
+  } else {
+    rowsHtml = visible
+      .map((entry) => {
+        const isRunning = entry.id === job?.current_entry_id;
+        const isQueued = !isRunning && pendingIds.has(entry.id);
+        const rowCls = isRunning ? "row-running" : isQueued ? "row-queued" : "";
+        const initial = (entry.email || "?").trim().charAt(0).toUpperCase();
+        const totp = entry.totp_preview;
+        const totpHtml = totp
+          ? `<button type="button" class="totp-badge mono" data-action="copy-totp" data-id="${escapeHtml(entry.id)}" data-code="${escapeHtml(totp.code)}" title="点击复制验证码">
+               <span>${escapeHtml(formatTotpCode(totp.code))}</span>
+               <span class="totp-sec"></span>
+             </button>`
+          : '<span class="muted">未配置</span>';
+
+        const subParts = [modeBadge(entry)];
+        if (entry.display_name) {
+          subParts.push(`<span class="meta-chip">${escapeHtml(entry.display_name)}</span>`);
+        }
+        if (entry.last_sub2api_account_id) {
+          subParts.push(`<span class="meta-chip mono">中转 #${entry.last_sub2api_account_id}</span>`);
+        }
+
+        let status;
+        let message;
+        let runAt = "";
+        if (isRunning) {
+          const step = jobStepInfo(job.step);
+          status = `<span class="pill ${step.cls}">${escapeHtml(step.label)}</span>`;
+          message = (job.step === "waiting_user" && job.waiting_reason) || step.hint;
+        } else if (isQueued) {
+          status = '<span class="pill pill-queued">排队中</span>';
+          message = "等待前面账号完成";
+        } else {
+          status = statusPill(entry);
+          message = entry.last_message;
+          if (entry.last_run_at) {
+            const dateTime = entry.last_run_at.replace(" ", "T");
+            const label = entry.last_run_at.replace("T", " ");
+            runAt = `<time class="status-time mono" datetime="${escapeHtml(dateTime)}" title="上次执行时间">${escapeHtml(label)}</time>`;
+          }
+        }
+
+        return `<tr class="${rowCls}">
+          <td class="col-check">
+            <input type="checkbox" class="row-check styled-cb" data-id="${escapeHtml(entry.id)}" />
+          </td>
+          <td>
+            <div class="acct-main">
+              <div class="acct-avatar" aria-hidden="true">${escapeHtml(initial)}</div>
+              <div>
+                <div class="acct-email">${escapeHtml(entry.email)}</div>
+                <div class="acct-sub">${subParts.join("")}</div>
+              </div>
+            </div>
+          </td>
+          <td>${totpHtml}</td>
+          <td>
+            ${status}
+            ${message ? `<div class="status-msg">${escapeHtml(message)}</div>` : ""}
+            ${runAt}
+          </td>
+          <td class="col-actions">
+            <div class="action-group">
+              <button type="button" class="btn btn-primary btn-xs" data-action="run-one" data-id="${escapeHtml(entry.id)}">登入</button>
+              <button type="button" class="btn btn-ghost icon-btn" data-action="edit" data-id="${escapeHtml(entry.id)}" title="编辑账号">
+                <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 3.5l3 3L7 16H4v-3l9.5-9.5z"/></svg>
+              </button>
+              <button type="button" class="btn btn-danger icon-btn" data-action="del" data-id="${escapeHtml(entry.id)}" title="删除账号">
+                <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h12M8 6V4h4v2M6 6l1 10h6l1-10"/></svg>
+              </button>
+            </div>
+          </td>
+        </tr>`;
+      })
+      .join("");
   }
 
-  tbody.innerHTML = visible
-    .map((entry) => {
-      const checked = state.selectedIds.has(entry.id) ? "checked" : "";
-      const rowCls = entry.id === activeEntryId ? "row-running" : "";
-      const initial = (entry.email || "?").trim().charAt(0).toUpperCase();
-      const totp = entry.totp_preview;
-      const expiringCls = totp && totp.remaining <= 5 ? " expiring" : "";
-      const totpHtml = totp
-        ? `<button type="button" class="totp-badge mono${expiringCls}" data-action="copy-totp" data-id="${escapeHtml(entry.id)}" data-code="${escapeHtml(totp.code)}" title="点击复制验证码">
-             <span>${formatTotpCode(totp.code)}</span>
-             <span class="totp-sec">${totp.remaining}s</span>
-           </button>`
-        : '<span class="muted">未配置</span>';
-
-      const subParts = [modeBadge(entry)];
-      if (entry.display_name) {
-        subParts.push(`<span class="meta-chip">${escapeHtml(entry.display_name)}</span>`);
-      }
-      if (entry.last_sub2api_account_id) {
-        subParts.push(`<span class="meta-chip mono">中转 #${entry.last_sub2api_account_id}</span>`);
-      }
-
-      const msgLine = entry.last_message
-        ? `<div class="status-msg">${escapeHtml(entry.last_message)}</div>`
-        : "";
-
-      return `<tr class="${rowCls}">
-        <td class="col-check">
-          <input type="checkbox" class="row-check styled-cb" data-id="${escapeHtml(entry.id)}" ${checked} />
-        </td>
-        <td>
-          <div class="acct-main">
-            <div class="acct-avatar" aria-hidden="true">${escapeHtml(initial)}</div>
-            <div>
-              <div class="acct-email">${escapeHtml(entry.email)}</div>
-              <div class="acct-sub">${subParts.join("")}</div>
-            </div>
-          </div>
-        </td>
-        <td>${totpHtml}</td>
-        <td>
-          ${statusPill(entry)}
-          ${msgLine}
-        </td>
-        <td class="col-actions">
-          <div class="action-group">
-            <button type="button" class="btn btn-primary btn-xs" data-action="run-one" data-id="${escapeHtml(entry.id)}">登入</button>
-            <button type="button" class="btn btn-ghost icon-btn" data-action="edit" data-id="${escapeHtml(entry.id)}" title="编辑账号">
-              <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 3.5l3 3L7 16H4v-3l9.5-9.5z"/></svg>
-            </button>
-            <button type="button" class="btn btn-danger icon-btn" data-action="del" data-id="${escapeHtml(entry.id)}" title="删除账号">
-              <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h12M8 6V4h4v2M6 6l1 10h6l1-10"/></svg>
-            </button>
-          </div>
-        </td>
-      </tr>`;
-    })
-    .join("");
-
+  if (rowsHtml !== state.accountRowsHtml) {
+    tbody.innerHTML = rowsHtml;
+    state.accountRowsHtml = rowsHtml;
+  }
+  tbody.querySelectorAll(".row-check").forEach((input) => {
+    input.checked = state.selectedIds.has(input.dataset.id);
+  });
+  renderAccountTotpCountdowns();
   updateSelectionControls();
+}
+
+function renderAccountTotpCountdowns() {
+  const previews = new Map(state.accounts.map((entry) => [entry.id, entry.totp_preview]));
+  $("accounts-tbody").querySelectorAll(".totp-badge").forEach((button) => {
+    const remaining = previews.get(button.dataset.id)?.remaining;
+    if (typeof remaining !== "number") return;
+    button.querySelector(".totp-sec").textContent = `${remaining}s`;
+    button.classList.toggle("expiring", remaining <= 5);
+  });
 }
 
 const STEP_MAP = {
   idle: { label: "空闲", cls: "pill-neutral" },
-  launching: { label: "申请授权中", cls: "pill-info" },
-  logging_in: { label: "浏览器登录中", cls: "pill-info" },
-  waiting_user: { label: "等待人工操作", cls: "pill-warning" },
-  exchanging: { label: "回写 Sub2API 中", cls: "pill-info" },
+  launching: { label: "申请授权中", cls: "pill-info", hint: "正在检查目标账号并申请授权链接" },
+  logging_in: { label: "浏览器登录中", cls: "pill-info", hint: "正在等待浏览器返回授权结果" },
+  waiting_user: { label: "等待人工操作", cls: "pill-warning", hint: "请在浏览器中完成登录" },
+  exchanging: { label: "回写 Sub2API 中", cls: "pill-info", hint: "正在保存授权结果" },
   done: { label: "已完成", cls: "pill-success" },
   error: { label: "执行失败", cls: "pill-danger" },
   cancelled: { label: "已取消", cls: "pill-warning" },
 };
+
+function jobStepInfo(step) {
+  return STEP_MAP[step] || { label: step, cls: "pill-neutral" };
+}
 
 function renderStepper(step) {
   const stepper = $("job-stepper");
@@ -408,12 +449,11 @@ function renderLogs(logs) {
 }
 
 function renderJob(job) {
-  const prevRunning = state.job?.running;
-  const prevEntryId = state.job?.current_entry_id;
   state.job = job;
+  renderAccounts();
   if (!job) return;
 
-  const stepInfo = STEP_MAP[job.step] || { label: job.step, cls: "pill-neutral" };
+  const stepInfo = jobStepInfo(job.step);
   const pill = $("job-step-pill");
   pill.textContent = stepInfo.label;
   pill.className = `pill ${stepInfo.cls}`;
@@ -470,59 +510,52 @@ function renderJob(job) {
   cancelBtn.classList.toggle("hidden", !job.running);
 
   renderLogs(job.logs);
+}
 
-  if (prevRunning !== job.running || prevEntryId !== job.current_entry_id) {
-    renderAccounts();
-  }
+function syncJobState(url, options) {
+  // Apply local snapshots in request order, including manual job actions.
+  const request = state.jobSync.then(async () => {
+    const data = await apiFetch(url, options);
+    if (Array.isArray(data.accounts)) state.accounts = data.accounts;
+    renderJob(data.job);
+    ensurePolling(data.job?.running);
+    return data;
+  });
+  state.jobSync = request.catch(() => {});
+  return request;
 }
 
 async function refreshState() {
-  const data = await apiFetch("/api/state");
+  const data = await syncJobState("/api/state");
   renderConfig(data.config);
-  state.accounts = data.accounts || [];
-  renderJob(data.job);
-  renderAccounts();
-  if (data.job?.running) {
-    ensurePolling(true);
-  }
 }
 
-async function refreshAccountsOnly() {
-  const data = await apiFetch("/api/state");
-  state.accounts = data.accounts || [];
-  renderJob(data.job);
-  renderAccounts();
+function refreshAccountsOnly() {
+  return syncJobState("/api/state");
 }
 
 function ensurePolling(active) {
-  if (active && !state.pollTimer) {
-    state.pollTimer = setInterval(async () => {
-      try {
-        const res = await apiFetch("/api/jobs/status");
-        const wasRunning = state.job?.running;
-        renderJob(res.job);
-        if (!res.job?.running) {
-          clearInterval(state.pollTimer);
-          state.pollTimer = null;
-          await refreshAccountsOnly();
-          if (wasRunning) {
-            if (res.job?.step === "done") {
-              showToast(`任务完成：成功 ${res.job.completed_count}，失败 ${res.job.failed_count}`, "ok");
-            } else if (res.job?.step === "error") {
-              showToast("任务执行失败，请查看运行日志", "err");
-            } else if (res.job?.step === "cancelled") {
-              showToast("任务已取消", "warn");
-            }
-          }
+  if (!active || state.pollTimer) return;
+  state.pollTimer = setTimeout(async () => {
+    try {
+      if (!state.job?.running) return;
+      const { job } = await syncJobState("/api/jobs/status");
+      if (!job?.running) {
+        if (job?.step === "done") {
+          showToast(`任务完成：成功 ${job.completed_count}，失败 ${job.failed_count}`, "ok");
+        } else if (job?.step === "error") {
+          showToast("任务执行失败，请查看运行日志", "err");
+        } else if (job?.step === "cancelled") {
+          showToast("任务已取消", "warn");
         }
-      } catch {
-        // Ignore transient poll errors
       }
-    }, 1000);
-  } else if (!active && state.pollTimer) {
-    clearInterval(state.pollTimer);
-    state.pollTimer = null;
-  }
+    } catch {
+      // Ignore transient poll errors
+    } finally {
+      state.pollTimer = null;
+      ensurePolling(state.job?.running);
+    }
+  }, 1000);
 }
 
 function buildConfigPayload() {
@@ -752,12 +785,10 @@ function bindEvents() {
     if (action === "run-one") {
       setMsg("job-msg", "");
       try {
-        const res = await apiFetch("/api/jobs/start", {
+        await syncJobState("/api/jobs/start", {
           method: "POST",
           body: JSON.stringify({ entry_ids: [id] }),
         });
-        renderJob(res.job);
-        ensurePolling(true);
         showToast("已启动独立 Chrome 窗口", "ok");
       } catch (err) {
         setMsg("job-msg", err.message, true);
@@ -793,12 +824,10 @@ function bindEvents() {
       return;
     }
     try {
-      const res = await apiFetch("/api/jobs/start", {
+      await syncJobState("/api/jobs/start", {
         method: "POST",
         body: JSON.stringify({ entry_ids: ids }),
       });
-      renderJob(res.job);
-      ensurePolling(true);
       showToast(`已启动批量队列（共 ${ids.length} 个账号）`, "ok");
     } catch (err) {
       setMsg("job-msg", err.message, true);
@@ -808,8 +837,7 @@ function bindEvents() {
 
   $("btn-cancel-job").addEventListener("click", async () => {
     try {
-      const res = await apiFetch("/api/jobs/cancel", { method: "POST" });
-      renderJob(res.job);
+      await syncJobState("/api/jobs/cancel", { method: "POST" });
       showToast("正在取消当前任务...", "warn");
     } catch (err) {
       setMsg("job-msg", err.message, true);
@@ -824,12 +852,11 @@ function bindEvents() {
       return;
     }
     try {
-      const res = await apiFetch("/api/jobs/manual-callback", {
+      await syncJobState("/api/jobs/manual-callback", {
         method: "POST",
         body: JSON.stringify({ callback_url: url }),
       });
       $("manual-callback-url").value = "";
-      renderJob(res.job);
       showToast("已提交回调 URL，正在回写中转", "ok");
     } catch (err) {
       setMsg("job-msg", err.message, true);
@@ -894,38 +921,30 @@ function bindEvents() {
   });
 }
 
-// Local-only TOTP countdown refresh (contacts only 127.0.0.1, never Sub2API)
 function startLocalTotpTicker() {
   if (state.tickTimer) return;
+  let refreshing = false;
   state.tickTimer = setInterval(async () => {
-    const hasAnyTotp = state.accounts.some((a) => a.has_totp);
-    if (!hasAnyTotp || state.job?.running) return;
     let needsFetch = false;
     for (const acct of state.accounts) {
       if (acct.totp_preview && typeof acct.totp_preview.remaining === "number") {
-        acct.totp_preview.remaining -= 1;
-        if (acct.totp_preview.remaining <= 0) {
+        acct.totp_preview.remaining = Math.max(0, acct.totp_preview.remaining - 1);
+        if (acct.totp_preview.remaining === 0) {
           needsFetch = true;
         }
       }
     }
-    if (needsFetch) {
+    renderAccountTotpCountdowns();
+    // While a job runs, the status response also refreshes TOTP codes.
+    if (needsFetch && !state.job?.running && !refreshing) {
+      refreshing = true;
       try {
         await refreshAccountsOnly();
       } catch {
         // Ignore
+      } finally {
+        refreshing = false;
       }
-    } else {
-      const byId = new Map(state.accounts.map((a) => [a.id, a]));
-      document.querySelectorAll("#accounts-tbody .totp-badge").forEach((btn) => {
-        const match = byId.get(btn.dataset.id);
-        const secEl = btn.querySelector(".totp-sec");
-        if (secEl && match?.totp_preview) {
-          const rem = match.totp_preview.remaining;
-          secEl.textContent = `${rem}s`;
-          btn.classList.toggle("expiring", rem <= 5);
-        }
-      });
     }
   }, 1000);
 }

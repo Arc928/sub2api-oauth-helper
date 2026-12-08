@@ -55,6 +55,12 @@ def create_app(
 
     application.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
+    def job_snapshot() -> dict[str, Any]:
+        return {
+            "job": runner.get_status(),
+            "accounts": [_serialize_account(item) for item in state_store.list_accounts()],
+        }
+
     @application.get("/")
     async def serve_index() -> FileResponse:
         return FileResponse(STATIC_DIR / "index.html")
@@ -68,12 +74,7 @@ def create_app(
         cfg = state_store.get_config()
         cfg_data = cfg.model_dump()
         cfg_data["has_api_key"] = bool(cfg.api_key)
-        accounts = [_serialize_account(item) for item in state_store.list_accounts()]
-        return {
-            "config": cfg_data,
-            "accounts": accounts,
-            "job": runner.get_status(),
-        }
+        return {"config": cfg_data, **job_snapshot()}
 
     @application.put("/api/config")
     async def update_config(payload: Sub2APIConfig) -> dict[str, Any]:
@@ -178,7 +179,7 @@ def create_app(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return {"job": runner.get_status()}
+        return job_snapshot()
 
     @application.post("/api/jobs/manual-callback")
     async def submit_manual_callback(payload: ManualCallbackRequest) -> dict[str, Any]:
@@ -188,16 +189,16 @@ def create_app(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return {"ok": True, "job": runner.get_status()}
+        return {"ok": True, **job_snapshot()}
 
     @application.post("/api/jobs/cancel")
     async def cancel_job() -> dict[str, Any]:
         await runner.cancel()
-        return {"ok": True, "job": runner.get_status()}
+        return {"ok": True, **job_snapshot()}
 
     @application.get("/api/jobs/status")
     async def get_job_status() -> dict[str, Any]:
-        return {"job": runner.get_status()}
+        return job_snapshot()
 
     return application
 

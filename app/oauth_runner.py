@@ -288,6 +288,7 @@ class JobState:
     current_entry_id: str = ""
     current_email: str = ""
     current_index: int = 0
+    pending_entry_ids: list[str] = field(default_factory=list)
     total_count: int = 0
     completed_count: int = 0
     failed_count: int = 0
@@ -338,6 +339,7 @@ class OAuthJobManager:
             "current_entry_id": self._state.current_entry_id,
             "current_email": self._state.current_email,
             "current_index": self._state.current_index,
+            "pending_entry_ids": list(self._state.pending_entry_ids),
             "total_count": self._state.total_count,
             "completed_count": self._state.completed_count,
             "failed_count": self._state.failed_count,
@@ -365,6 +367,10 @@ class OAuthJobManager:
         self._state = JobState(
             running=True,
             step="launching",
+            current_entry_id=entries[0].id,
+            current_email=entries[0].email,
+            current_index=1,
+            pending_entry_ids=[entry.id for entry in entries[1:]],
             total_count=len(entries),
         )
         self._log(f"开始执行 OAuth 登录任务，共 {len(entries)} 个账号")
@@ -396,6 +402,8 @@ class OAuthJobManager:
                 self._state.current_index = idx
                 self._state.current_entry_id = entry.id
                 self._state.current_email = entry.email
+                self._state.pending_entry_ids = [pending.id for pending in entries[idx:]]
+                self._state.step = "launching"
                 self._state.waiting_reason = ""
 
                 try:
@@ -417,7 +425,7 @@ class OAuthJobManager:
                     )
                     self._state.step = "cancelled"
                     self._log(f"⏹ {entry.email}: 任务已取消")
-                    break
+                    return
                 except Exception as exc:
                     err_msg = str(exc) or exc.__class__.__name__
                     self.store.record_run_result(
@@ -438,6 +446,7 @@ class OAuthJobManager:
             self._manual_callback_future = None
             self._state.running = False
             self._state.waiting_reason = ""
+            self._state.pending_entry_ids = []
             self._log("任务队列执行结束")
 
     async def _resolve_target_account_id(
