@@ -1,16 +1,39 @@
-import { app, BrowserWindow } from "electron";
-import { join } from "node:path";
+import { app, BrowserWindow, clipboard, dialog, ipcMain, shell } from "electron";
+import { resolve, join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { IPC_CHANNELS } from "../shared/ipc";
+import { createServiceHandlers, registerIpcHandlers } from "./ipcHandlers";
+import { OAuthJobManager } from "./oauthRunner";
+import { StateStore } from "./storage";
 
-/**
- * Placeholder Electron main entrypoint (replaced by backend worker).
- */
+const rendererFile = join(__dirname, "../renderer/index.html");
+const devRendererUrl = app.isPackaged ? undefined : process.env.ELECTRON_RENDERER_URL;
+const rendererOrigin = devRendererUrl ? new URL(devRendererUrl).origin : null;
+const rendererFileUrl = pathToFileURL(rendererFile).href;
+
+let win: BrowserWindow | null = null;
+let runner: OAuthJobManager | null = null;
+let quitting = false;
+
+function isRendererUrl(raw: string): boolean {
+  if (!URL.canParse(raw)) return false;
+  const url = new URL(raw);
+  if (rendererOrigin) return url.origin === rendererOrigin;
+  url.search = "";
+  url.hash = "";
+  return url.href === rendererFileUrl;
+}
+
 function createWindow(): void {
-  const win = new BrowserWindow({
-    width: 1380,
-    height: 880,
+  if (quitting || win) return;
+  const window = new BrowserWindow({
+    width: 1400,
+    height: 900,
     minWidth: 1024,
     minHeight: 680,
-    backgroundColor: "#0c0a09",
+    show: false,
+    backgroundColor: "#0c0d10",
+    ...(process.platform === "darwin" ? { titleBarStyle: "hiddenInset", trafficLightPosition: { x: 16, y: 16 } } : {}),
     webPreferences: {
       preload: join(__dirname, "../preload/index.js"),
       contextIsolation: true,
@@ -18,15 +41,74 @@ function createWindow(): void {
       sandbox: true,
     },
   });
-
-  if (process.env.ELECTRON_RENDERER_URL) {
-    void win.loadURL(process.env.ELECTRON_RENDERER_URL);
-  } else {
-    void win.loadFile(join(__dirname, "../renderer/index.html"));
-  }
+  win = window;
+  window.once("ready-to-show", () => { if (!quitting) window.show(); });
+  window.once("closed", () => { if (win === window) win = null; });
+  window.webContents.on("will-navigate", (event, url) => { if (!isRendererUrl(url)) event.preventDefault(); });
+  window.webContents.on("will-redirect", (event, url) => { if (!isRendererUrl(url)) event.preventDefault(); });
+  window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  const load = devRendererUrl ? window.loadURL(devRendererUrl) : window.loadFile(rendererFile);
+  void load.catch(() => {
+    if (!quitting && !window.isDestroyed()) dialog.showErrorBox("无法打开应用", "无法加载应用界面。");
+  });
 }
 
-void app.whenReady().then(createWindow);
-app.on("window-all-closed", () => {
-  if (process.platform !== "darwin") app.quit();
-});
+async function initialize(): Promise<void> {
+  const statePath = resolve(process.env.SUB2API_HELPER_DATA_PATH || join(app.getPath("userData"), "state.json"));
+  const store = new StateStore(statePath);
+  await store.load();
+  if (quitting) return;
+  runner = new OAuthJobManager(store, {
+    onSnapshot(snapshot) {
+      if (win && !win.isDestroyed() && !win.webContents.isDestroyed() && isRendererUrl(win.webContents.getURL())) {
+        win.webContents.send(IPC_CHANNELS.EVENT_JOB_SNAPSHOT, snapshot);
+      }
+    },
+  });
+  registerIpcHandlers(ipcMain, createServiceHandlers({
+    store, runner, version: app.getVersion(), clipboard, shell,
+    dialog: {
+      showOpenDialog(options) { return win ? dialog.showOpenDialog(win, options) : dialog.showOpenDialog(options); },
+      showSaveDialog(options) { return win ? dialog.showSaveDialog(win, options) : dialog.showSaveDialog(options); },
+    },
+  }), (event) => Boolean(win && !win.isDestroyed() && event.sender === win.webContents &&
+    event.senderFrame === win.webContents.mainFrame && isRendererUrl(event.senderFrame.url)));
+  createWindow();
+}
+
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  app.on("second-instance", () => {
+    if (quitting || !runner) return;
+    if (!win) createWindow();
+    if (win?.isMinimized()) win.restore();
+    win?.show();
+    win?.focus();
+  });
+
+  app.on("activate", () => {
+    if (runner) createWindow();
+  });
+  app.on("window-all-closed", () => {
+    if (process.platform !== "darwin") app.quit();
+  });
+
+  app.on("before-quit", (event) => {
+    event.preventDefault();
+    if (quitting) return;
+    quitting = true;
+    void (async () => {
+      try {
+        await runner?.shutdown(10_000);
+      } finally {
+        app.exit(0);
+      }
+    })().catch(() => {});
+  });
+
+  void app.whenReady().then(initialize).catch(() => {
+    dialog.showErrorBox("无法打开应用", "初始化本地数据时发生错误。");
+    app.quit();
+  });
+}

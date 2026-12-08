@@ -10,6 +10,8 @@ files:
   - "!tests/**"
   - "!test/**"
   - "!src/**"
+  - "!**/__pycache__/**"
+  - "!{pyproject.toml,uv.lock,start.sh}"
   - "!.venv/**"
   - "!data/**"
 asarUnpack:
