@@ -218,26 +218,37 @@ jobs:
             gh release create "$TAG" dist-artifacts/* --title "$TAG" --generate-notes
           fi
 
-      - name: Check Homebrew Tap sync token
+      - name: Check Homebrew Tap sync credentials
         id: tap_auth
         env:
+          HOMEBREW_TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         run: |
-          if [ -n "$HOMEBREW_TAP_TOKEN" ]; then
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          if [ -n "$HOMEBREW_TAP_DEPLOY_KEY" ]; then
+            echo "mode=ssh" >> "$GITHUB_OUTPUT"
+          elif [ -n "$HOMEBREW_TAP_TOKEN" ]; then
+            echo "mode=token" >> "$GITHUB_OUTPUT"
           else
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::HOMEBREW_TAP_TOKEN secret is not set; skipping Homebrew Tap sync."
+            echo "mode=none" >> "$GITHUB_OUTPUT"
+            echo "::notice::Neither HOMEBREW_TAP_DEPLOY_KEY nor HOMEBREW_TAP_TOKEN is set; skipping Homebrew Tap sync."
           fi
 
       - name: Setup Node.js for Homebrew Cask renderer
-        if: steps.tap_auth.outputs.enabled == 'true'
+        if: steps.tap_auth.outputs.mode != 'none'
         uses: actions/setup-node@v4
         with:
           node-version: "24"
 
-      - name: Checkout Homebrew Tap repository
-        if: steps.tap_auth.outputs.enabled == 'true'
+      - name: Checkout Homebrew Tap repository (Deploy Key)
+        if: steps.tap_auth.outputs.mode == 'ssh'
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/homebrew-tap
+          ssh-key: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+          path: homebrew-tap
+
+      - name: Checkout Homebrew Tap repository (Token)
+        if: steps.tap_auth.outputs.mode == 'token'
         uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/homebrew-tap
@@ -245,7 +256,7 @@ jobs:
           path: homebrew-tap
 
       - name: Update Homebrew Tap Cask
-        if: steps.tap_auth.outputs.enabled == 'true'
+        if: steps.tap_auth.outputs.mode != 'none'
         env:
           TAG: ${{ github.ref_name }}
           REPO_OWNER: ${{ github.repository_owner }}

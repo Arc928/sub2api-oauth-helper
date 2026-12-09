@@ -82,7 +82,7 @@ brew uninstall --cask sub2api-oauth-helper
 > brew install --cask Arc928/sub2api-oauth-helper/sub2api-oauth-helper
 > ```
 >
-> **维护者自动同步**：在 GitHub 仓库创建 `Arc928/homebrew-tap`，并在本仓库 `Settings → Secrets and variables → Actions` 配置 `HOMEBREW_TAP_TOKEN`（对 `Arc928/homebrew-tap` 具备 `Contents: Read and write` 权限）后，每次推送 `v*` 标签发版时 CI 会自动调用 `scripts/render-homebrew-cask.mjs` 同步更新 Cask 版本号与 `sha256`。
+> **维护者自动同步**：已通过 `Arc928/homebrew-tap` 单仓库可写 Deploy Key（私钥存于主仓库 Actions Secret `HOMEBREW_TAP_DEPLOY_KEY`，亦兼容 `HOMEBREW_TAP_TOKEN`）完成自动同步配置。每次推送 `v*` 标签发版时，CI 会自动调用 `scripts/render-homebrew-cask.mjs` 更新 `Arc928/homebrew-tap` 中的 Cask 版本号与 `sha256`。
 
 #### 方式 2：直接下载 GitHub Release `.dmg`
 
