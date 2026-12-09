@@ -21,8 +21,10 @@ mac:
   target:
     - dmg
     - zip
+  identity: "-"
   hardenedRuntime: false
   gatekeeperAssess: false
+  notarize: false
 win:
   icon: build/icon.ico
   target:

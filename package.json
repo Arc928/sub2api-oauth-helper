@@ -1,6 +1,6 @@
 {
   "name": "sub2api-oauth-helper",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Local desktop helper for semi-automated OpenAI OAuth login and Sub2API credential writeback",
   "author": "Arc928",
   "private": true,

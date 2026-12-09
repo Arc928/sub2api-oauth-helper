@@ -96,7 +96,89 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Package installer
+      - name: Package installer (macOS)
+        if: matrix.label == 'macOS'
+        run: npm run ${{ matrix.script }}
+
+      - name: Verify macOS app code signature
+        if: matrix.label == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          mount_dir=""
+          zip_dir=""
+          cleanup() {
+            if [ -n "$mount_dir" ]; then
+              hdiutil detach "$mount_dir" -force >/dev/null 2>&1 || true
+              rmdir "$mount_dir" >/dev/null 2>&1 || true
+            fi
+            if [ -n "$zip_dir" ]; then
+              rm -rf "$zip_dir" >/dev/null 2>&1 || true
+            fi
+          }
+          trap cleanup EXIT
+
+          apps=(release/mac*/*.app)
+          if [ "${#apps[@]}" -eq 0 ]; then
+            echo "No macOS .app bundle found in release/mac*" >&2
+            exit 1
+          fi
+          for app in "${apps[@]}"; do
+            echo "Verifying app bundle: $app"
+            codesign --verify --deep --strict --verbose=2 "$app"
+            info="$(codesign -dv --verbose=4 "$app" 2>&1)"
+            echo "$info"
+            grep -q "^Identifier=com.sub2api.oauthhelper$" <<< "$info"
+            grep -q "^Sealed Resources version=" <<< "$info"
+          done
+
+          dmgs=(release/*.dmg)
+          if [ "${#dmgs[@]}" -eq 0 ]; then
+            echo "No macOS .dmg found in release/" >&2
+            exit 1
+          fi
+          for dmg in "${dmgs[@]}"; do
+            mount_dir="$(mktemp -d)"
+            hdiutil attach -nobrowse -readonly -mountpoint "$mount_dir" "$dmg"
+            dmg_apps=("$mount_dir"/*.app)
+            if [ "${#dmg_apps[@]}" -eq 0 ]; then
+              echo "No .app bundle found inside $dmg" >&2
+              exit 1
+            fi
+            for app in "${dmg_apps[@]}"; do
+              echo "Verifying DMG app bundle: $app"
+              codesign --verify --deep --strict --verbose=2 "$app"
+            done
+            hdiutil detach "$mount_dir"
+            rmdir "$mount_dir"
+            mount_dir=""
+          done
+
+          zips=(release/*-mac.zip)
+          if [ "${#zips[@]}" -eq 0 ]; then
+            echo "No macOS .zip found in release/" >&2
+            exit 1
+          fi
+          for zip_file in "${zips[@]}"; do
+            zip_dir="$(mktemp -d)"
+            ditto -x -k "$zip_file" "$zip_dir"
+            zip_apps=("$zip_dir"/*.app)
+            if [ "${#zip_apps[@]}" -eq 0 ]; then
+              echo "No .app bundle found inside $zip_file" >&2
+              exit 1
+            fi
+            for app in "${zip_apps[@]}"; do
+              echo "Verifying ZIP app bundle: $app"
+              codesign --verify --deep --strict --verbose=2 "$app"
+            done
+            rm -rf "$zip_dir"
+            zip_dir=""
+          done
+
+      - name: Package installer (Windows)
+        if: matrix.label == 'Windows'
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
         run: npm run ${{ matrix.script }}
