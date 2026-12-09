@@ -217,3 +217,66 @@ jobs:
           else
             gh release create "$TAG" dist-artifacts/* --title "$TAG" --generate-notes
           fi
+
+      - name: Check Homebrew Tap sync token
+        id: tap_auth
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -n "$HOMEBREW_TAP_TOKEN" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::HOMEBREW_TAP_TOKEN secret is not set; skipping Homebrew Tap sync."
+          fi
+
+      - name: Setup Node.js for Homebrew Cask renderer
+        if: steps.tap_auth.outputs.enabled == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Checkout Homebrew Tap repository
+        if: steps.tap_auth.outputs.enabled == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: homebrew-tap
+
+      - name: Update Homebrew Tap Cask
+        if: steps.tap_auth.outputs.enabled == 'true'
+        env:
+          TAG: ${{ github.ref_name }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          REPO_NAME: ${{ github.event.repository.name }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          zips=(dist-artifacts/*-arm64-mac.zip)
+          if [ "${#zips[@]}" -ne 1 ]; then
+            echo "Expected exactly one arm64 macOS zip in dist-artifacts/, found ${#zips[@]}" >&2
+            exit 1
+          fi
+
+          sha256="$(sha256sum "${zips[0]}" | awk '{print $1}')"
+          version="${TAG#v}"
+
+          node scripts/render-homebrew-cask.mjs \
+            --version "$version" \
+            --sha256 "$sha256" \
+            --owner "$REPO_OWNER" \
+            --repo "$REPO_NAME" \
+            --out homebrew-tap/Casks/sub2api-oauth-helper.rb
+
+          cd homebrew-tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Casks/sub2api-oauth-helper.rb
+          if git diff --cached --quiet; then
+            echo "Homebrew Cask is already up to date for v${version}."
+          else
+            git commit -m "chore(cask): update sub2api-oauth-helper to ${version}"
+            git push
+          fi

@@ -63,7 +63,30 @@ CSC_IDENTITY_AUTO_DISCOVERY=false npm run package:win
 
 ### macOS 安装与首次打开说明
 
-GitHub Release 的 macOS 安装包使用本地 **ad-hoc 签名**（未购买 Apple 开发者证书及公证），因此从浏览器下载后首次打开会触发 macOS Gatekeeper 提示「无法验证开发者」（不会再报「已损坏」）。将 `Sub2API OAuth Helper.app` 拖入「应用程序（`/Applications`）」后，任选其一放行即可：
+#### 方式 1：通过 Homebrew Tap 安装（Apple Silicon，推荐，安装后零弹窗）
+
+Cask 会在 `postflight_steps` 中自动清除 `com.apple.quarantine`，安装后可直接双击启动且支持 `brew upgrade` 升级：
+
+```bash
+# 安装（独立 Tap：Arc928/homebrew-tap）
+brew install --cask Arc928/tap/sub2api-oauth-helper
+
+# 升级 / 卸载
+brew upgrade --cask sub2api-oauth-helper
+brew uninstall --cask sub2api-oauth-helper
+```
+
+> 也可直接从本仓库内置的 `Casks/sub2api-oauth-helper.rb` 安装：
+> ```bash
+> brew tap Arc928/sub2api-oauth-helper https://github.com/Arc928/sub2api-oauth-helper.git
+> brew install --cask Arc928/sub2api-oauth-helper/sub2api-oauth-helper
+> ```
+>
+> **维护者自动同步**：在 GitHub 仓库创建 `Arc928/homebrew-tap`，并在本仓库 `Settings → Secrets and variables → Actions` 配置 `HOMEBREW_TAP_TOKEN`（对 `Arc928/homebrew-tap` 具备 `Contents: Read and write` 权限）后，每次推送 `v*` 标签发版时 CI 会自动调用 `scripts/render-homebrew-cask.mjs` 同步更新 Cask 版本号与 `sha256`。
+
+#### 方式 2：直接下载 GitHub Release `.dmg`
+
+GitHub Release 的 macOS 安装包使用本地 **ad-hoc 签名**（未购买 Apple 开发者证书及公证），因此通过浏览器下载后首次打开会触发 macOS Gatekeeper 提示「无法验证开发者」（不会再报「已损坏」）。将 `Sub2API OAuth Helper.app` 拖入「应用程序（`/Applications`）」后，任选其一放行即可：
 
 1. **系统设置放行（推荐）**：双击打开并点「完成」关闭提示 → 打开 **系统设置 → 隐私与安全性** → 点击底部关于 `Sub2API OAuth Helper` 的 **「仍要打开」**。
 2. **终端移除隔离属性**：
