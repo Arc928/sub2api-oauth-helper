@@ -46,7 +46,7 @@ describe("render-homebrew-cask script", () => {
   });
 
   it("matches the checked-in Casks/sub2api-oauth-helper.rb canonical format", () => {
-    const checkedIn = readFileSync(resolve(process.cwd(), "Casks/sub2api-oauth-helper.rb"), "utf8");
+    const checkedIn = readFileSync(resolve(process.cwd(), "Casks/sub2api-oauth-helper.rb"), "utf8").replace(/\r\n/g, "\n");
     const versionMatch = checkedIn.match(/^\s*version "([^"]+)"$/m);
     const shaMatch = checkedIn.match(/^\s*sha256 "([0-9a-f]{64})"$/m);
 
