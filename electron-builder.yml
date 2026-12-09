@@ -10,8 +10,6 @@ files:
   - "!src/**"
   - "!build/**"
   - "!.github/**"
-  - "!.venv/**"
-  - "!data/**"
 asarUnpack:
   - node_modules/playwright-core/**
 npmRebuild: false
