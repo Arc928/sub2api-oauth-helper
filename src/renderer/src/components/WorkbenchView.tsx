@@ -9,6 +9,11 @@ import type {
   SerializedAccount,
 } from "@shared/types";
 import { getAccountOutcome } from "@renderer/lib/format";
+import type {
+  RemoteStatusFilter,
+  RemoteSyncComputation,
+  RemoteSyncSessionState,
+} from "@renderer/lib/remoteSync";
 import { AccountQueue, type AccountStatusFilter } from "./AccountQueue";
 import { LoginConsole } from "./LoginConsole";
 
@@ -21,6 +26,9 @@ export interface WorkbenchViewProps {
   elapsedSeconds: number;
   searchQuery: string;
   statusFilter: AccountStatusFilter;
+  remoteSync: RemoteSyncSessionState;
+  remoteSyncComputation: RemoteSyncComputation | null;
+  remoteFilter: RemoteStatusFilter;
   selectedIds: ReadonlySet<string>;
   reconcileMessages: ReadonlyMap<string, string>;
   busyResultIds: ReadonlySet<string>;
@@ -28,6 +36,11 @@ export interface WorkbenchViewProps {
   busyControl: string | null;
   onSearchChange: (value: string) => void;
   onStatusFilterChange: (filter: AccountStatusFilter) => void;
+  onRemoteFilterChange: (filter: RemoteStatusFilter) => void;
+  onSyncRemoteAccounts: () => void;
+  onSelectNeedsLogin: (entryIds: string[]) => void;
+  onOpenRemoteOnlyDialog: () => void;
+  onOpenSettings: () => void;
   onToggleSelect: (id: string, checked: boolean) => void;
   onToggleSelectAll: (visibleIds: string[], checked: boolean) => void;
   onOpenEntry: () => void;
@@ -158,11 +171,19 @@ export function WorkbenchView(props: WorkbenchViewProps): JSX.Element {
           elapsedSeconds={props.elapsedSeconds}
           searchQuery={props.searchQuery}
           statusFilter={props.statusFilter}
+          remoteSync={props.remoteSync}
+          remoteSyncComputation={props.remoteSyncComputation}
+          remoteFilter={props.remoteFilter}
           selectedIds={props.selectedIds}
           reconcileMessages={props.reconcileMessages}
           busyResultIds={props.busyResultIds}
           onSearchChange={props.onSearchChange}
           onStatusFilterChange={props.onStatusFilterChange}
+          onRemoteFilterChange={props.onRemoteFilterChange}
+          onSyncRemoteAccounts={props.onSyncRemoteAccounts}
+          onSelectNeedsLogin={props.onSelectNeedsLogin}
+          onOpenRemoteOnlyDialog={props.onOpenRemoteOnlyDialog}
+          onOpenSettings={props.onOpenSettings}
           onToggleSelect={props.onToggleSelect}
           onToggleSelectAll={props.onToggleSelectAll}
           onOpenEntry={props.onOpenEntry}
