@@ -2,13 +2,13 @@ import * as fs from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { beforeEach, expect, it, vi } from "vitest";
 import { IPC_CHANNELS as channel, type OAuthHelperApi } from "../../src/shared/ipc";
-import type { IpcResult } from "../../src/shared/types";
+import type { IpcResult, RemoteOpenAIAccount } from "../../src/shared/types";
 import { ConflictError, MissingEntryError, ValueError } from "../../src/main/errors";
 import { createServiceHandlers, mapIpcError, registerIpcHandlers } from "../../src/main/ipcHandlers";
 import { OAuthJobManager } from "../../src/main/oauthRunner";
 import { StateStore, StorageError, StorageLoadError } from "../../src/main/storage";
 import { Sub2APIError } from "../../src/main/sub2apiClient";
-import { config, email, result, secret, useTempFiles } from "./fixtures";
+import { config, deferred, email, result, secret, useTempFiles } from "./fixtures";
 
 const electron = vi.hoisted(() => ({
   exposeInMainWorld: vi.fn(),
@@ -141,6 +141,145 @@ it("tests selected resources in parallel under one deadline and keeps the stored
   expect(store.getConfig()).toEqual(config);
 });
 
+it("syncs complete remote OpenAI OAuth account status using saved config without changing local state", async () => {
+  const accounts: RemoteOpenAIAccount[] = [{
+    id: 73, name: "Remote OAuth", email, platform: "openai", type: "oauth",
+    status: "error", error_message: "token expired", schedulable: false, expires_at: 1_797_000_000,
+    auto_pause_on_expired: true, last_used_at: "2026-12-08T15:00:00Z",
+    created_at: "2026-12-01T08:00:00Z", updated_at: "2026-12-08T15:40:00Z",
+    rate_limited_at: "2026-12-08T15:30:00Z", rate_limit_reset_at: "2026-12-08T16:30:00Z",
+    overload_until: "2026-12-08T15:55:00Z", temp_unschedulable_until: "2026-12-08T16:00:00Z",
+    temp_unschedulable_reason: "upstream overload", proxy_id: 31, group_ids: [2, 5], concurrency: 0, priority: 0,
+    credentials_status: { access_token: true, refresh_token: false },
+    extra: { email, plan_type: "plus", usage: { remaining: 0 } },
+    credentials: { email, access_token: "remote-token", expires_at: "2026-12-08T16:00:00Z" },
+  }];
+  const listOpenAIAccounts = vi.fn(async () => accounts);
+  const close = vi.fn(async () => {});
+  const listGroups = vi.fn(async () => []);
+  const listProxies = vi.fn(async () => []);
+  const clientFactory = vi.fn((_saved: typeof config) => ({ listGroups, listProxies, listOpenAIAccounts, close }));
+  const { handlers, store, runner, dataPath } = await setup({ clientFactory });
+  await store.updateConfig(config);
+  const entry = await store.addAccount({ email, password: "pw" });
+  await store.recordRunResult(entry.id, result({ status: "banned", stage: "login" }));
+  const localAccounts = store.listAccounts();
+  const savedFile = await fs.readFile(dataPath, "utf8");
+  const requireWritable = vi.spyOn(store, "requireWritable");
+  const updateConfig = vi.spyOn(store, "updateConfig");
+  const recordRunResult = vi.spyOn(store, "recordRunResult");
+  const accountChange = vi.spyOn(runner, "accountChange");
+
+  expect(await handlers[channel.SUB2API_SYNC_OPENAI_ACCOUNTS]()).toEqual(ok({
+    base_url: config.base_url, synced_at: "2026-12-08 23:52:04", accounts,
+  }));
+  expect(requireWritable).toHaveBeenCalledOnce();
+  expect(clientFactory).toHaveBeenCalledExactlyOnceWith(config);
+  expect(listOpenAIAccounts).toHaveBeenCalledExactlyOnceWith("", 200, expect.any(AbortSignal));
+  expect(close).toHaveBeenCalledExactlyOnceWith();
+  expect(listGroups).not.toHaveBeenCalled();
+  expect(listProxies).not.toHaveBeenCalled();
+  expect(updateConfig).not.toHaveBeenCalled();
+  expect(recordRunResult).not.toHaveBeenCalled();
+  expect(accountChange).not.toHaveBeenCalled();
+  expect(store.getConfig()).toEqual(config);
+  expect(store.listAccounts()).toEqual(localAccounts);
+  expect(await fs.readFile(dataPath, "utf8")).toBe(savedFile);
+});
+
+it.each([{ base_url: "" }, { base_url: "   " }, { api_key: "" }, { api_key: "   " }])
+  ("rejects syncing with missing saved credentials %j before constructing a client", async (missing) => {
+    const clientFactory = vi.fn(() => { throw new Error("client must not be constructed"); });
+    const { handlers, store } = await setup({ clientFactory });
+    await store.updateConfig({ ...config, ...missing });
+
+    expect(await handlers[channel.SUB2API_SYNC_OPENAI_ACCOUNTS]()).toEqual({
+      ok: false, error: {
+        status: 400, code: "VALIDATION_ERROR",
+        message: "请先在「连接与策略」填写并保存 Sub2API 地址与管理员密钥 / Token",
+      },
+    });
+    expect(clientFactory).not.toHaveBeenCalled();
+  });
+
+it("reports an invalid saved Sub2API URL as a validation error during sync", async () => {
+  const { handlers, store } = await setup();
+  await store.updateConfig({ ...config, base_url: "invalid" });
+
+  expect(await handlers[channel.SUB2API_SYNC_OPENAI_ACCOUNTS]()).toEqual({
+    ok: false, error: {
+      status: 400, code: "VALIDATION_ERROR", message: "Sub2API 地址无效，请填写完整的 HTTP 或 HTTPS 地址。",
+    },
+  });
+});
+
+it("rejects syncing when local storage is corrupt", async () => {
+  const clientFactory = vi.fn(() => { throw new Error("client must not be constructed"); });
+  const { handlers, store, dataPath } = await setup({ clientFactory }, true);
+
+  expect(await handlers[channel.SUB2API_SYNC_OPENAI_ACCOUNTS]()).toEqual({
+    ok: false, error: { status: 409, code: "STORAGE_LOAD_ERROR", message: store.getStorageStatus().load_error },
+  });
+  expect(clientFactory).not.toHaveBeenCalled();
+  expect(await fs.readFile(dataPath, "utf8")).toBe("corrupt");
+});
+
+it.each([
+  { syncTimeoutMs: 30, connectionTimeoutMs: 1 },
+  { connectionTimeoutMs: 30 },
+])("times out an unresponsive sync and waits for client cleanup with deadlines %j", async (timeouts) => {
+  const listOpenAIAccounts = vi.fn(async (_search: string, _pageSize: number, _signal?: AbortSignal) =>
+    new Promise<never>(() => {}));
+  const cleanup = deferred<void>();
+  const closing = deferred<void>();
+  const close = vi.fn(async () => { closing.resolve(); await cleanup.promise; });
+  const clientFactory = () => ({ listGroups: async () => [], listProxies: async () => [], listOpenAIAccounts, close });
+  const { handlers, store } = await setup({ clientFactory, ...timeouts });
+  await store.updateConfig(config);
+
+  let settled = false;
+  const pending = handlers[channel.SUB2API_SYNC_OPENAI_ACCOUNTS]().then((response) => { settled = true; return response; });
+  await closing.promise;
+  expect(listOpenAIAccounts.mock.calls[0][2]?.aborted).toBe(true);
+  expect(close).toHaveBeenCalledExactlyOnceWith();
+  expect(settled).toBe(false);
+  cleanup.resolve();
+  expect(await pending).toEqual({
+    ok: false, error: { status: 504, code: "SUB2API_ERROR", message: "同步中转站账号超时，请重试。" },
+  });
+});
+
+it.each([
+  [new Sub2APIError("admin token rejected", 401), 401, "SUB2API_ERROR", "admin token rejected"],
+  [new Sub2APIError("upstream unavailable", 503), 503, "SUB2API_ERROR", "upstream unavailable"],
+  [new ValueError("invalid remote account response"), 400, "VALIDATION_ERROR", "invalid remote account response"],
+  [new Error("internal details"), 502, "SUB2API_ERROR", "同步中转站账号失败，请重试。"],
+])("handles sync failure %s and closes the client", async (error, status, code, message) => {
+  const listOpenAIAccounts = vi.fn(async () => { throw error; });
+  const close = vi.fn(async () => { throw new Error("cleanup failed"); });
+  const clientFactory = () => ({ listGroups: async () => [], listProxies: async () => [], listOpenAIAccounts, close });
+  const { handlers, store } = await setup({ clientFactory });
+  await store.updateConfig(config);
+
+  expect(await handlers[channel.SUB2API_SYNC_OPENAI_ACCOUNTS]()).toEqual({ ok: false, error: { status, code, message } });
+  expect(close).toHaveBeenCalledExactlyOnceWith();
+});
+
+it("keeps runner maintenance available while syncing and supports empty catalogs without client cleanup", async () => {
+  const started = deferred<void>();
+  const catalog = deferred<RemoteOpenAIAccount[]>();
+  const listOpenAIAccounts = vi.fn(async () => { started.resolve(); return catalog.promise; });
+  const clientFactory = () => ({ listGroups: async () => [], listProxies: async () => [], listOpenAIAccounts });
+  const { handlers, store, runner } = await setup({ clientFactory });
+  await store.updateConfig(config);
+
+  const pending = handlers[channel.SUB2API_SYNC_OPENAI_ACCOUNTS]();
+  await started.promise;
+  await expect(runner.accountChange("", () => "available")).resolves.toBe("available");
+  catalog.resolve([]);
+  expect(await pending).toEqual(ok({ base_url: config.base_url, synced_at: "2026-12-08 23:52:04", accounts: [] }));
+});
+
 it("exports, opens, and saves backups through dialogs with secret and size controls", async () => {
   const { handlers, dir, dialog, store } = await setup();
   await store.updateConfig(config);
@@ -269,6 +408,7 @@ it("exposes all preload methods with their frozen channels and argument order", 
     [api.exportStorageDialog(), channel.STORAGE_EXPORT_DIALOG, {}],
     [api.pickBackupFile(), channel.STORAGE_PICK_FILE], [api.importStorage(backup), channel.STORAGE_IMPORT, backup],
     [api.updateConfig(config), channel.CONFIG_UPDATE, config], [api.testSub2APIConnection(), channel.SUB2API_TEST, {}],
+    [api.syncRemoteOpenAIAccounts(), channel.SUB2API_SYNC_OPENAI_ACCOUNTS],
     [api.createAccount(account), channel.ACCOUNTS_CREATE, account],
     [api.previewBatchAccounts(batch), channel.ACCOUNTS_BATCH_PREVIEW, batch],
     [api.batchCreateAccounts(batch), channel.ACCOUNTS_BATCH_CREATE, batch],

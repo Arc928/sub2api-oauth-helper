@@ -1,9 +1,12 @@
 import { useEffect, useMemo, useRef, type JSX } from "react";
 import clsx from "clsx";
 import {
+  CheckSquare,
+  Cloud,
   Pencil,
   Play,
   Plus,
+  RefreshCw,
   Search,
   Trash2,
   Inbox,
@@ -20,6 +23,12 @@ import {
   getModeBadgeInfo,
   getStatusPillInfo,
 } from "@renderer/lib/format";
+import type {
+  RemoteStatusFilter,
+  RemoteSyncComputation,
+  RemoteSyncSessionState,
+  RemoteSyncSummary,
+} from "@renderer/lib/remoteSync";
 
 export type AccountStatusFilter =
   | "all"
@@ -38,6 +47,21 @@ const FILTER_DEFS: Array<{ key: AccountStatusFilter; label: string }> = [
   { key: "attention", label: "待处理" },
 ];
 
+const REMOTE_FILTER_DEFS: Array<{
+  key: RemoteStatusFilter;
+  label: string;
+  getCount: (summary: RemoteSyncSummary) => number;
+  onlyWhenPositive?: boolean;
+}> = [
+  { key: "all", label: "全部", getCount: (s) => s.localTotal },
+  { key: "healthy", label: "已登录", getCount: (s) => s.healthyCount },
+  { key: "error", label: "异常/过期", getCount: (s) => s.errorCount },
+  { key: "paused", label: "暂停/停用", getCount: (s) => s.pausedCount },
+  { key: "limited", label: "限流/冷却", getCount: (s) => s.limitedCount },
+  { key: "missing", label: "未入库", getCount: (s) => s.missingCount },
+  { key: "conflict", label: "冲突", getCount: (s) => s.conflictCount, onlyWhenPositive: true },
+];
+
 export interface AccountQueueProps {
   accounts: SerializedAccount[];
   job: JobStatus | null;
@@ -45,11 +69,19 @@ export interface AccountQueueProps {
   elapsedSeconds: number;
   searchQuery: string;
   statusFilter: AccountStatusFilter;
+  remoteSync: RemoteSyncSessionState;
+  remoteSyncComputation: RemoteSyncComputation | null;
+  remoteFilter: RemoteStatusFilter;
   selectedIds: ReadonlySet<string>;
   reconcileMessages: ReadonlyMap<string, string>;
   busyResultIds: ReadonlySet<string>;
   onSearchChange: (value: string) => void;
   onStatusFilterChange: (filter: AccountStatusFilter) => void;
+  onRemoteFilterChange: (filter: RemoteStatusFilter) => void;
+  onSyncRemoteAccounts: () => void;
+  onSelectNeedsLogin: (entryIds: string[]) => void;
+  onOpenRemoteOnlyDialog: () => void;
+  onOpenSettings: () => void;
   onToggleSelect: (id: string, checked: boolean) => void;
   onToggleSelectAll: (visibleIds: string[], checked: boolean) => void;
   onOpenEntry: () => void;
@@ -88,11 +120,19 @@ export function AccountQueue({
   elapsedSeconds,
   searchQuery,
   statusFilter,
+  remoteSync,
+  remoteSyncComputation,
+  remoteFilter,
   selectedIds,
   reconcileMessages,
   busyResultIds,
   onSearchChange,
   onStatusFilterChange,
+  onRemoteFilterChange,
+  onSyncRemoteAccounts,
+  onSelectNeedsLogin,
+  onOpenRemoteOnlyDialog,
+  onOpenSettings,
   onToggleSelect,
   onToggleSelectAll,
   onOpenEntry,
@@ -137,18 +177,50 @@ export function AccountQueue({
     const q = searchQuery.trim().toLowerCase();
     return accounts.filter((entry) => {
       if (!matchesStatusFilter(entry, job, statusFilter)) return false;
+      const remoteMatch = remoteSyncComputation?.byEntryId.get(entry.id) ?? null;
+      if (remoteSyncComputation && remoteFilter !== "all") {
+        if (remoteMatch?.category !== remoteFilter) return false;
+      }
       if (!q) return true;
+      const conflictTokens = remoteMatch
+        ? remoteMatch.conflictAccounts.map((acc) => `#${acc.id} ${acc.name ?? ""}`)
+        : [];
       const hay = [
         entry.email,
         entry.display_name,
         entry.target_account_id ? `#${entry.target_account_id}` : "",
         entry.last_sub2api_account_id ? `#${entry.last_sub2api_account_id}` : "",
+        remoteMatch?.remoteAccountId !== null && remoteMatch?.remoteAccountId !== undefined
+          ? `#${remoteMatch.remoteAccountId}`
+          : "",
+        remoteMatch?.remoteAccount?.name ?? "",
+        ...conflictTokens,
       ]
         .join(" ")
         .toLowerCase();
       return hay.includes(q);
     });
-  }, [accounts, job, statusFilter, searchQuery]);
+  }, [accounts, job, statusFilter, remoteSyncComputation, remoteFilter, searchQuery]);
+
+  const selectableNeedsLoginIds = useMemo(() => {
+    if (!remoteSyncComputation) return [];
+    const ids: string[] = [];
+    for (const entry of accounts) {
+      const match = remoteSyncComputation.byEntryId.get(entry.id);
+      if (!match?.needsLogin) continue;
+      const { pending, status } = getAccountOutcome(entry, job);
+      if (
+        pending ||
+        status === "banned" ||
+        status === "reconcile_required" ||
+        status === "pending_save"
+      ) {
+        continue;
+      }
+      ids.push(entry.id);
+    }
+    return ids;
+  }, [accounts, job, remoteSyncComputation]);
 
   const allBanned = useMemo(
     () => accounts.filter((entry) => getAccountOutcome(entry, job).status === "banned"),
@@ -187,8 +259,23 @@ export function AccountQueue({
   }, [someVisibleChecked]);
 
   const locked = Boolean(job?.running || storageBlocked);
+  const isSyncing = remoteSync.status === "syncing";
+  const showRemoteColumn = remoteSyncComputation !== null;
   const deleteBannedDisabled = bannedTargets.length === 0 || locked;
   const batchRunDisabled = selectedIds.size === 0 || locked;
+
+  const remoteStatusLabel = isSyncing
+    ? "正在同步中转站…"
+    : remoteSync.status === "error"
+      ? "中转站同步失败"
+      : "中转站已同步";
+  const remoteDotTone = isSyncing
+    ? "tone-info"
+    : remoteSync.status === "error" || Boolean(remoteSync.error)
+      ? "tone-danger"
+      : remoteSync.stale
+        ? "tone-warning"
+        : "tone-success";
 
   return (
     <section className="queue-pane" aria-label="本地账号队列">
@@ -212,6 +299,16 @@ export function AccountQueue({
           >
             <Plus size={13} />
             录入账号
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            data-testid="btn-sync-remote"
+            disabled={isSyncing || storageBlocked}
+            onClick={onSyncRemoteAccounts}
+          >
+            <RefreshCw size={13} className={clsx(isSyncing && "spin-icon")} />
+            <span>{isSyncing ? "同步中…" : "同步中转站状态"}</span>
           </button>
         </div>
 
@@ -247,6 +344,119 @@ export function AccountQueue({
           </button>
         </div>
       </div>
+
+      {remoteSync.status !== "idle" && (
+        <div className="remote-sync-bar" data-testid="remote-sync-bar">
+          <div className="remote-sync-head">
+            <div className="remote-sync-meta">
+              <span
+                className={clsx("status-dot", remoteDotTone, isSyncing && "is-pulsing")}
+                aria-hidden="true"
+              />
+              <strong className="remote-sync-title">{remoteStatusLabel}</strong>
+              {remoteSync.baseUrl && (
+                <span className="meta-chip mono remote-sync-url" title={remoteSync.baseUrl}>
+                  {remoteSync.baseUrl}
+                </span>
+              )}
+              {remoteSync.syncedAt && (
+                <span
+                  className="meta-chip mono"
+                  title={`最近同步时间：${remoteSync.syncedAt}`}
+                >
+                  {remoteSync.syncedAt}
+                </span>
+              )}
+              {remoteSyncComputation && (
+                <span className="remote-sync-total">
+                  中转站共{" "}
+                  <strong className="mono">{remoteSyncComputation.summary.remoteTotal}</strong> 个
+                </span>
+              )}
+              {remoteSync.stale && (
+                <span className="pill pill-warning" data-testid="remote-sync-stale">
+                  队列已变更，建议重新同步
+                </span>
+              )}
+            </div>
+
+            <div className="remote-sync-actions">
+              {selectableNeedsLoginIds.length > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-xs"
+                  data-testid="btn-select-needs-login"
+                  disabled={locked}
+                  onClick={() => onSelectNeedsLogin(selectableNeedsLoginIds)}
+                >
+                  <CheckSquare size={12} />
+                  <span>勾选未入库/异常 ({selectableNeedsLoginIds.length})</span>
+                </button>
+              )}
+
+              {remoteSyncComputation && remoteSyncComputation.remoteOnly.length > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-xs"
+                  data-testid="btn-view-remote-only"
+                  onClick={onOpenRemoteOnlyDialog}
+                >
+                  <Cloud size={12} />
+                  <span>仅中转站 ({remoteSyncComputation.remoteOnly.length})</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {remoteSync.error && (
+            <div className="remote-sync-error" role="alert" data-testid="remote-sync-error">
+              <span className="remote-sync-error-text">{remoteSync.error}</span>
+              <div className="remote-sync-error-actions">
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-xs"
+                  disabled={isSyncing || storageBlocked}
+                  onClick={onSyncRemoteAccounts}
+                >
+                  重试
+                </button>
+                {remoteSync.error.includes("连接与策略") && (
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-xs"
+                    onClick={onOpenSettings}
+                  >
+                    前往配置
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {remoteSyncComputation && (
+            <div className="remote-sync-filters" role="tablist" aria-label="中转站状态筛选">
+              {REMOTE_FILTER_DEFS.map((item) => {
+                const count = item.getCount(remoteSyncComputation.summary);
+                if (item.onlyWhenPositive && count === 0) return null;
+                return (
+                  <button
+                    key={item.key}
+                    type="button"
+                    role="tab"
+                    aria-selected={remoteFilter === item.key}
+                    className={clsx("filter-pill", remoteFilter === item.key && "is-active")}
+                    data-remote-filter={item.key}
+                    onClick={() => onRemoteFilterChange(item.key)}
+                  >
+                    <span>{item.label}</span>
+                    <span className="filter-pill-count mono">{count}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
 
       <div className="filter-strip">
         <div className="filter-pills" role="tablist" aria-label="账号状态筛选">
@@ -287,6 +497,7 @@ export function AccountQueue({
               </th>
               <th>账号与策略</th>
               <th className="col-totp">实时 2FA</th>
+              {showRemoteColumn && <th className="col-remote">中转站状态</th>}
               <th>执行结果</th>
               <th className="col-actions">操作</th>
             </tr>
@@ -294,7 +505,7 @@ export function AccountQueue({
           <tbody>
             {visibleAccounts.length === 0 ? (
               <tr>
-                <td colSpan={5}>
+                <td colSpan={showRemoteColumn ? 6 : 5}>
                   <div className="empty-state">
                     <Inbox size={32} strokeWidth={1.5} />
                     <p className="empty-state-title">
@@ -370,6 +581,7 @@ export function AccountQueue({
                 const needsRetryScheduling =
                   !pending && result?.stage === "written" && result.scheduling === "pending";
                 const rowActionDisabled = locked || Boolean(pending) || status === "reconcile_required";
+                const remoteMatch = remoteSyncComputation?.byEntryId.get(entry.id) ?? null;
 
                 return (
                   <tr
@@ -448,6 +660,37 @@ export function AccountQueue({
                         <span className="hint-text">未配置</span>
                       )}
                     </td>
+
+                    {showRemoteColumn && (
+                      <td className="col-remote">
+                        {remoteMatch ? (
+                          <div className="remote-cell">
+                            <div className="result-badges">
+                              <span className={`pill pill-${remoteMatch.tone}`}>
+                                {remoteMatch.label}
+                              </span>
+                              {remoteMatch.remoteAccountId !== null && (
+                                <span className="meta-chip mono">
+                                  #{remoteMatch.remoteAccountId}
+                                </span>
+                              )}
+                              {remoteMatch.remoteHealth?.planType && (
+                                <span className="meta-chip">
+                                  {remoteMatch.remoteHealth.planType}
+                                </span>
+                              )}
+                            </div>
+                            {remoteMatch.detail && (
+                              <div className="remote-detail" title={remoteMatch.detail}>
+                                {remoteMatch.detail}
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          <span className="hint-text">—</span>
+                        )}
+                      </td>
+                    )}
 
                     <td>
                       <div className="result-cell">

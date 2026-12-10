@@ -1,5 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type JSX } from "react";
-import { hasUnsavedConfigChanges, uniquePositiveIds } from "@shared/backupInspect";
+import {
+  hasUnsavedConfigChanges,
+  normalizeBaseUrl,
+  uniquePositiveIds,
+} from "@shared/backupInspect";
 import type { OAuthHelperApi } from "@shared/ipc";
 import {
   DEFAULT_CONFIG,
@@ -39,6 +43,13 @@ import {
   toConfigPayload,
 } from "@renderer/lib/config";
 import { getAccountOutcome, getJobStepInfo } from "@renderer/lib/format";
+import {
+  computeRemoteAccountSync,
+  createInitialRemoteSyncState,
+  formatLocalNow,
+  type RemoteStatusFilter,
+  type RemoteSyncSessionState,
+} from "@renderer/lib/remoteSync";
 import { applyTheme, loadInitialTheme, type AppTheme } from "@renderer/lib/theme";
 import { AccountEntryView } from "@renderer/components/AccountEntryView";
 import type { AccountStatusFilter } from "@renderer/components/AccountQueue";
@@ -50,6 +61,7 @@ import {
 } from "@renderer/components/DeleteBannedDialog";
 import { DesktopRuntimeNotice } from "@renderer/components/DesktopRuntimeNotice";
 import { EditAccountModal } from "@renderer/components/EditAccountModal";
+import { RemoteOnlyAccountsDialog } from "@renderer/components/RemoteOnlyAccountsDialog";
 import { ResolveResultDialog } from "@renderer/components/ResolveResultDialog";
 import { SettingsView, type ConnectionResultsMap } from "@renderer/components/SettingsView";
 import { Sidebar } from "@renderer/components/Sidebar";
@@ -60,6 +72,17 @@ import { WorkbenchView } from "@renderer/components/WorkbenchView";
 
 const SUB2API_DATALIST_ID = "sub2api-accounts-datalist";
 const MAX_LOG_EVENTS = 1000;
+
+function getConnectionSignature(
+  cfg: Pick<Sub2APIConfig, "base_url" | "auth_mode" | "api_key"> | null | undefined,
+): string {
+  if (!cfg) return "";
+  return JSON.stringify({
+    base_url: normalizeBaseUrl(cfg.base_url),
+    auth_mode: cfg.auth_mode === "bearer" ? "bearer" : "api_key",
+    api_key: cfg.api_key.trim(),
+  });
+}
 
 export interface AppProps {
   api?: OAuthHelperApi | null;
@@ -87,6 +110,7 @@ function DesktopWorkbenchApp({ api, initialView }: DesktopWorkbenchAppProps): JS
   const [meta, setMeta] = useState<AppMeta | null>(null);
   const [storage, setStorage] = useState<StorageStatus | null>(null);
   const [savedConfig, setSavedConfig] = useState<ConfigResponse | null>(null);
+  const savedConfigRef = useRef<ConfigResponse | null>(null);
   const [draftConfig, setDraftConfig] = useState<Sub2APIConfig>(DEFAULT_CONFIG);
   const draftConfigRef = useRef<Sub2APIConfig>(DEFAULT_CONFIG);
   draftConfigRef.current = draftConfig;
@@ -128,6 +152,15 @@ function DesktopWorkbenchApp({ api, initialView }: DesktopWorkbenchAppProps): JS
   const [connectionPill, setConnectionPill] = useState<ConnectionPillState>("idle");
   const testedConfigSigRef = useRef("");
   const connectionResultsRef = useRef<ConnectionResultsMap>({});
+
+  // Session-only remote OpenAI OAuth status sync state
+  const [remoteSync, setRemoteSync] = useState<RemoteSyncSessionState>(() =>
+    createInitialRemoteSyncState(),
+  );
+  const remoteSyncRef = useRef<RemoteSyncSessionState>(remoteSync);
+  const remoteSyncRequestIdRef = useRef(0);
+  const [remoteFilter, setRemoteFilter] = useState<RemoteStatusFilter>("all");
+  const [remoteOnlyDialogOpen, setRemoteOnlyDialogOpen] = useState(false);
 
   // Queue state
   const [searchQuery, setSearchQuery] = useState("");
@@ -190,6 +223,25 @@ function DesktopWorkbenchApp({ api, initialView }: DesktopWorkbenchAppProps): JS
     applyTheme(theme);
   }, [theme]);
 
+  const updateRemoteSync = useCallback((next: RemoteSyncSessionState) => {
+    remoteSyncRef.current = next;
+    setRemoteSync(next);
+  }, []);
+
+  const clearRemoteSync = useCallback(() => {
+    remoteSyncRequestIdRef.current += 1;
+    updateRemoteSync(createInitialRemoteSyncState());
+    setRemoteFilter("all");
+    setRemoteOnlyDialogOpen(false);
+  }, [updateRemoteSync]);
+
+  const markRemoteSyncStale = useCallback(() => {
+    const current = remoteSyncRef.current;
+    if (current.status === "ready" && !current.stale) {
+      updateRemoteSync({ ...current, stale: true });
+    }
+  }, [updateRemoteSync]);
+
   const applyJobAndAccounts = useCallback(
     (payload: {
       job?: JobStatus | null;
@@ -217,6 +269,7 @@ function DesktopWorkbenchApp({ api, initialView }: DesktopWorkbenchAppProps): JS
       setJob(nextJob);
 
       if (prevJob?.running && nextJob && !nextJob.running) {
+        markRemoteSyncStale();
         const tone: ToastTone =
           nextJob.step === "done" ? "ok" : nextJob.step === "error" ? "err" : "warn";
         showToast(getJobStepInfo(nextJob.step).label || "批次结束", tone);
@@ -266,7 +319,7 @@ function DesktopWorkbenchApp({ api, initialView }: DesktopWorkbenchAppProps): JS
         }
       }
     },
-    [showToast],
+    [markRemoteSyncStale, showToast],
   );
 
   const runSerialized = useCallback(<T,>(operation: () => Promise<T>): Promise<T> => {
@@ -275,30 +328,45 @@ function DesktopWorkbenchApp({ api, initialView }: DesktopWorkbenchAppProps): JS
     return request;
   }, []);
 
-  const hydrateConfig = useCallback((cfg: ConfigResponse | null | undefined) => {
-    if (!cfg) return;
-    const normalized = normalizeConfigResponse(cfg);
-    setSavedConfig(normalized);
-    const nextDraft: Sub2APIConfig = {
-      base_url: normalized.base_url,
-      auth_mode: normalized.auth_mode,
-      api_key: normalized.api_key,
-      default_group_ids: normalized.default_group_ids,
-      default_proxy_id: normalized.default_proxy_id,
-      default_concurrency: normalized.default_concurrency,
-      default_priority: normalized.default_priority,
-      enable_schedulable_after_reauth: normalized.enable_schedulable_after_reauth,
-      auto_fill_credentials: normalized.auto_fill_credentials,
-      auto_confirm_workspace_consent: normalized.auto_confirm_workspace_consent,
-      headless_login: normalized.headless_login,
-      local_browser_proxy: normalized.local_browser_proxy,
-    };
-    draftConfigRef.current = nextDraft;
-    setDraftConfig(nextDraft);
-    setConcurrencyRaw(String(normalized.default_concurrency));
-    setPriorityRaw(String(normalized.default_priority));
-    setGroupIdsRaw(normalized.default_group_ids.join(","));
-  }, []);
+  const hydrateConfig = useCallback(
+    (cfg: ConfigResponse | null | undefined) => {
+      if (!cfg) return;
+      const normalized = normalizeConfigResponse(cfg);
+      const prevSavedSig = getConnectionSignature(savedConfigRef.current);
+      const nextSig = getConnectionSignature(normalized);
+      savedConfigRef.current = normalized;
+      if (
+        (remoteSyncRef.current.connSig && remoteSyncRef.current.connSig !== nextSig) ||
+        (prevSavedSig && prevSavedSig !== nextSig && remoteSyncRef.current.status !== "idle")
+      ) {
+        clearRemoteSync();
+      }
+      if (prevSavedSig && prevSavedSig !== nextSig && testedConfigSigRef.current !== nextSig) {
+        setSub2apiAccounts([]);
+      }
+      setSavedConfig(normalized);
+      const nextDraft: Sub2APIConfig = {
+        base_url: normalized.base_url,
+        auth_mode: normalized.auth_mode,
+        api_key: normalized.api_key,
+        default_group_ids: normalized.default_group_ids,
+        default_proxy_id: normalized.default_proxy_id,
+        default_concurrency: normalized.default_concurrency,
+        default_priority: normalized.default_priority,
+        enable_schedulable_after_reauth: normalized.enable_schedulable_after_reauth,
+        auto_fill_credentials: normalized.auto_fill_credentials,
+        auto_confirm_workspace_consent: normalized.auto_confirm_workspace_consent,
+        headless_login: normalized.headless_login,
+        local_browser_proxy: normalized.local_browser_proxy,
+      };
+      draftConfigRef.current = nextDraft;
+      setDraftConfig(nextDraft);
+      setConcurrencyRaw(String(normalized.default_concurrency));
+      setPriorityRaw(String(normalized.default_priority));
+      setGroupIdsRaw(normalized.default_group_ids.join(","));
+    },
+    [clearRemoteSync],
+  );
 
   const refreshState = useCallback(
     async (updateConfigDraft: boolean): Promise<void> => {
@@ -416,6 +484,32 @@ function DesktopWorkbenchApp({ api, initialView }: DesktopWorkbenchAppProps): JS
     return hasUnsavedConfigChanges(savedConfig, toConfigPayload(draftConfig));
   }, [savedConfig, draftConfig, concurrencyRaw, priorityRaw]);
 
+  const savedConnSig = useMemo(
+    () => getConnectionSignature(savedConfig),
+    [savedConfig],
+  );
+
+  const remoteSyncComputation = useMemo(() => {
+    const hasReadySnapshot =
+      remoteSync.status === "ready" ||
+      (remoteSync.status === "syncing" &&
+        remoteSync.syncedAt !== null &&
+        Boolean(savedConnSig) &&
+        remoteSync.connSig === savedConnSig);
+    if (!hasReadySnapshot) return null;
+    return computeRemoteAccountSync(accounts, remoteSync.accounts);
+  }, [accounts, remoteSync, savedConnSig]);
+
+  useEffect(() => {
+    if (
+      remoteFilter === "conflict" &&
+      remoteSyncComputation &&
+      remoteSyncComputation.summary.conflictCount === 0
+    ) {
+      setRemoteFilter("all");
+    }
+  }, [remoteFilter, remoteSyncComputation]);
+
   const storageBlocked = Boolean(storage?.load_error);
 
   const attentionCount = useMemo(() => {
@@ -495,6 +589,7 @@ function DesktopWorkbenchApp({ api, initialView }: DesktopWorkbenchAppProps): JS
     }
     setSavingConfig(true);
     try {
+      const prevSavedSig = getConnectionSignature(savedConfigRef.current);
       const payload = toConfigPayload({
         ...draftConfig,
         default_concurrency: parsedConc.value,
@@ -502,6 +597,26 @@ function DesktopWorkbenchApp({ api, initialView }: DesktopWorkbenchAppProps): JS
       });
       const res = await api.updateConfig(payload);
       hydrateConfig(res.config);
+      const nextSaved = savedConfigRef.current;
+      const nextSavedSig = getConnectionSignature(nextSaved);
+      if (
+        nextSavedSig !== prevSavedSig &&
+        testedConfigSigRef.current === nextSavedSig &&
+        connectionResultsRef.current.openai_accounts?.ok &&
+        nextSaved?.base_url?.trim() &&
+        nextSaved.has_api_key
+      ) {
+        remoteSyncRequestIdRef.current += 1;
+        updateRemoteSync({
+          status: "ready",
+          baseUrl: normalizeBaseUrl(nextSaved.base_url) || nextSaved.base_url.trim(),
+          connSig: nextSavedSig,
+          syncedAt: formatLocalNow(),
+          accounts: connectionResultsRef.current.openai_accounts.items,
+          error: "",
+          stale: false,
+        });
+      }
       setConfigMsg({ text: "配置已保存", isError: false });
       showToast("中转站配置已保存", "ok");
     } catch (err) {
@@ -520,6 +635,7 @@ function DesktopWorkbenchApp({ api, initialView }: DesktopWorkbenchAppProps): JS
     savingConfig,
     showToast,
     storageBlocked,
+    updateRemoteSync,
   ]);
 
   const resetConnectionCache = useCallback(() => {
@@ -530,7 +646,91 @@ function DesktopWorkbenchApp({ api, initialView }: DesktopWorkbenchAppProps): JS
     setProxies([]);
     setSub2apiAccounts([]);
     setConnectionPill("idle");
-  }, []);
+    clearRemoteSync();
+  }, [clearRemoteSync]);
+
+  const handleSyncRemoteAccounts = useCallback(async () => {
+    if (remoteSyncRef.current.status === "syncing" || storageBlocked) return;
+    const currentSaved = savedConfigRef.current;
+    if (!currentSaved?.base_url?.trim() || !currentSaved.has_api_key) {
+      const msg = "请先在「连接与策略」填写并保存 Sub2API 地址与管理员密钥 / Token";
+      updateRemoteSync({
+        status: "error",
+        baseUrl: "",
+        connSig: "",
+        syncedAt: null,
+        accounts: [],
+        error: msg,
+        stale: false,
+      });
+      showToast(msg, "err");
+      return;
+    }
+
+    const connSig = getConnectionSignature(currentSaved);
+    const reqId = ++remoteSyncRequestIdRef.current;
+    const prev = remoteSyncRef.current;
+    const canPreservePrev = prev.status === "ready" && prev.connSig === connSig;
+
+    updateRemoteSync({
+      status: "syncing",
+      baseUrl: canPreservePrev ? prev.baseUrl : normalizeBaseUrl(currentSaved.base_url),
+      connSig,
+      syncedAt: canPreservePrev ? prev.syncedAt : null,
+      accounts: canPreservePrev ? prev.accounts : [],
+      error: "",
+      stale: canPreservePrev ? prev.stale : false,
+    });
+
+    try {
+      const res = await api.syncRemoteOpenAIAccounts();
+      if (
+        remoteSyncRequestIdRef.current !== reqId ||
+        getConnectionSignature(savedConfigRef.current) !== connSig
+      ) {
+        return;
+      }
+      updateRemoteSync({
+        status: "ready",
+        baseUrl: res.base_url || normalizeBaseUrl(currentSaved.base_url),
+        connSig,
+        syncedAt: res.synced_at,
+        accounts: res.accounts,
+        error: "",
+        stale: false,
+      });
+      if (getConnectionSignature(draftConfigRef.current) === connSig) {
+        setSub2apiAccounts(res.accounts);
+      }
+      const comp = computeRemoteAccountSync(accountsRef.current, res.accounts);
+      const extra =
+        comp.summary.needsLoginCount > 0
+          ? `（待登入/异常 ${comp.summary.needsLoginCount} 个）`
+          : "";
+      showToast(`已同步中转站 ${res.accounts.length} 个 OpenAI OAuth 账号${extra}`, "ok");
+    } catch (err) {
+      if (remoteSyncRequestIdRef.current !== reqId) return;
+      const msg = getErrorMessage(err);
+      if (prev.status === "ready" && prev.connSig === connSig) {
+        updateRemoteSync({
+          ...prev,
+          status: "ready",
+          error: msg,
+        });
+      } else {
+        updateRemoteSync({
+          status: "error",
+          baseUrl: normalizeBaseUrl(currentSaved.base_url),
+          connSig,
+          syncedAt: null,
+          accounts: [],
+          error: msg,
+          stale: false,
+        });
+      }
+      showToast(msg, "err");
+    }
+  }, [api, showToast, storageBlocked, updateRemoteSync]);
 
   const handleTestConnection = useCallback(
     async (resources?: Sub2APIResource[]) => {
@@ -544,7 +744,7 @@ function DesktopWorkbenchApp({ api, initialView }: DesktopWorkbenchAppProps): JS
         auth_mode: payload.auth_mode,
         api_key: payload.api_key,
       };
-      const signature = JSON.stringify(connReq);
+      const signature = getConnectionSignature(payload);
       if (signature !== testedConfigSigRef.current) {
         testedConfigSigRef.current = signature;
         connectionResultsRef.current = {};
@@ -560,9 +760,18 @@ function DesktopWorkbenchApp({ api, initialView }: DesktopWorkbenchAppProps): JS
           ...connReq,
           ...(resources ? { resources } : {}),
         });
+        const nextResources: ConnectionResultsMap = { ...res.resources };
+        let syncedOpenAIItems: RemoteOpenAIAccount[] | null = null;
+        if (res.resources.openai_accounts?.ok) {
+          syncedOpenAIItems = res.openai_accounts ?? res.resources.openai_accounts.items;
+          nextResources.openai_accounts = {
+            ...res.resources.openai_accounts,
+            items: syncedOpenAIItems,
+          };
+        }
         const merged: ConnectionResultsMap = {
           ...connectionResultsRef.current,
-          ...res.resources,
+          ...nextResources,
         };
         connectionResultsRef.current = merged;
         setConnectionResults(merged);
@@ -573,8 +782,25 @@ function DesktopWorkbenchApp({ api, initialView }: DesktopWorkbenchAppProps): JS
         if (res.resources.proxies?.ok) {
           setProxies(res.proxies ?? res.resources.proxies.items);
         }
-        if (res.resources.openai_accounts?.ok) {
-          setSub2apiAccounts(res.openai_accounts ?? res.resources.openai_accounts.items);
+        if (syncedOpenAIItems !== null) {
+          setSub2apiAccounts(syncedOpenAIItems);
+          const currentSaved = savedConfigRef.current;
+          if (
+            signature === getConnectionSignature(currentSaved) &&
+            currentSaved?.base_url?.trim() &&
+            currentSaved.has_api_key
+          ) {
+            remoteSyncRequestIdRef.current += 1;
+            updateRemoteSync({
+              status: "ready",
+              baseUrl: normalizeBaseUrl(payload.base_url) || payload.base_url,
+              connSig: signature,
+              syncedAt: formatLocalNow(),
+              accounts: syncedOpenAIItems,
+              error: "",
+              stale: false,
+            });
+          }
         }
 
         const results = Object.values(merged).filter((item) => item !== undefined);
@@ -595,7 +821,7 @@ function DesktopWorkbenchApp({ api, initialView }: DesktopWorkbenchAppProps): JS
         setTestingConnection(false);
       }
     },
-    [api, draftConfig],
+    [api, draftConfig, updateRemoteSync],
   );
 
   // Storage recovery
@@ -612,6 +838,7 @@ function DesktopWorkbenchApp({ api, initialView }: DesktopWorkbenchAppProps): JS
       setStorageMsg({ text: "正在恢复本地状态…", isError: false });
       try {
         const res = await api.recoverStorage({ action });
+        clearRemoteSync();
         await refreshState(true);
         setStorageMsg(null);
         showToast(
@@ -626,7 +853,7 @@ function DesktopWorkbenchApp({ api, initialView }: DesktopWorkbenchAppProps): JS
         setStorageBusy(false);
       }
     },
-    [api, refreshState, showToast, storageBusy],
+    [api, clearRemoteSync, refreshState, showToast, storageBusy],
   );
 
   // Account operations
@@ -708,6 +935,9 @@ function DesktopWorkbenchApp({ api, initialView }: DesktopWorkbenchAppProps): JS
         accounts: res.accounts,
         job: res.job,
       });
+      if (res.deleted_remote_count > 0) {
+        markRemoteSyncStale();
+      }
       setSelectedIds((prev) => {
         const next = new Set(prev);
         for (const id of res.deleted_ids) {
@@ -724,7 +954,7 @@ function DesktopWorkbenchApp({ api, initialView }: DesktopWorkbenchAppProps): JS
       );
       return res;
     },
-    [api, applyJobAndAccounts, runSerialized, showToast],
+    [api, applyJobAndAccounts, markRemoteSyncStale, runSerialized, showToast],
   );
 
   // Clipboard & TOTP helpers
@@ -889,6 +1119,9 @@ function DesktopWorkbenchApp({ api, initialView }: DesktopWorkbenchAppProps): JS
           });
         }
         applyJobAndAccounts({ accounts: res.accounts, job: res.job });
+        if (action === "reconcile" || action === "retry-scheduling") {
+          markRemoteSyncStale();
+        }
         const pending = res.job?.pending_saves?.[entryId];
         const msg = pending ? `${res.result.message} ${pending.error}` : res.result.message;
         setJobMsg({ text: msg, isError: Boolean(pending) });
@@ -912,7 +1145,7 @@ function DesktopWorkbenchApp({ api, initialView }: DesktopWorkbenchAppProps): JS
         });
       }
     },
-    [api, applyJobAndAccounts, runSerialized, showToast],
+    [api, applyJobAndAccounts, markRemoteSyncStale, runSerialized, showToast],
   );
 
   const handleResolveResult = useCallback(
@@ -927,13 +1160,23 @@ function DesktopWorkbenchApp({ api, initialView }: DesktopWorkbenchAppProps): JS
         return next;
       });
       applyJobAndAccounts({ accounts: data.accounts, job: data.job });
+      markRemoteSyncStale();
       const pending = data.job?.pending_saves?.[entryId];
       setJobMsg({
         text: pending?.error || data.result.message,
         isError: Boolean(pending),
       });
     },
-    [api, applyJobAndAccounts, runSerialized],
+    [api, applyJobAndAccounts, markRemoteSyncStale, runSerialized],
+  );
+
+  const handleSelectNeedsLogin = useCallback(
+    (entryIds: string[]) => {
+      if (!entryIds.length) return;
+      setSelectedIds(new Set(entryIds));
+      showToast(`已勾选 ${entryIds.length} 个未入库或异常账号`, "ok");
+    },
+    [showToast],
   );
 
   // Selection toggles
@@ -1027,6 +1270,9 @@ function DesktopWorkbenchApp({ api, initialView }: DesktopWorkbenchAppProps): JS
               elapsedSeconds={elapsedSeconds}
               searchQuery={searchQuery}
               statusFilter={statusFilter}
+              remoteSync={remoteSync}
+              remoteSyncComputation={remoteSyncComputation}
+              remoteFilter={remoteFilter}
               selectedIds={selectedIds}
               reconcileMessages={reconcileMessages}
               busyResultIds={busyResultIds}
@@ -1034,6 +1280,11 @@ function DesktopWorkbenchApp({ api, initialView }: DesktopWorkbenchAppProps): JS
               busyControl={busyControl}
               onSearchChange={setSearchQuery}
               onStatusFilterChange={setStatusFilter}
+              onRemoteFilterChange={setRemoteFilter}
+              onSyncRemoteAccounts={() => void handleSyncRemoteAccounts()}
+              onSelectNeedsLogin={handleSelectNeedsLogin}
+              onOpenRemoteOnlyDialog={() => setRemoteOnlyDialogOpen(true)}
+              onOpenSettings={() => setActiveView("settings")}
               onToggleSelect={handleToggleSelect}
               onToggleSelectAll={handleToggleSelectAll}
               onOpenEntry={() => setActiveView("entry")}
@@ -1151,6 +1402,15 @@ function DesktopWorkbenchApp({ api, initialView }: DesktopWorkbenchAppProps): JS
         savedConfig={savedConfig}
         onClose={() => setDeleteBannedDialog(null)}
         onConfirm={handleConfirmDeleteBanned}
+      />
+
+      <RemoteOnlyAccountsDialog
+        open={remoteOnlyDialogOpen && Boolean(remoteSyncComputation)}
+        baseUrl={remoteSync.baseUrl}
+        syncedAt={remoteSync.syncedAt}
+        items={remoteSyncComputation?.remoteOnly ?? []}
+        onClose={() => setRemoteOnlyDialogOpen(false)}
+        onCopyText={(text, label) => void handleCopyText(text, label)}
       />
 
       <ToastStack toasts={toasts} />

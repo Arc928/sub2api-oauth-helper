@@ -2,7 +2,9 @@ import * as fs from "node:fs/promises";
 import { basename, dirname } from "node:path";
 import type { IpcMain, IpcMainInvokeEvent, OpenDialogOptions, SaveDialogOptions } from "electron";
 import { IPC_CHANNELS, type IpcChannel } from "../shared/ipc";
-import type { IpcErrorPayload, IpcResult, Sub2APIConfig, Sub2APIResource, TestConnectionResponse } from "../shared/types";
+import type {
+  IpcErrorPayload, IpcResult, Sub2APIConfig, Sub2APIResource, SyncOpenAIAccountsResponse, TestConnectionResponse,
+} from "../shared/types";
 import { raceWithAbort } from "./abortUtils";
 import { ConflictError, MissingEntryError, ValueError } from "./errors";
 import type { OAuthJobManager } from "./oauthRunner";
@@ -25,6 +27,7 @@ interface ServiceDependencies {
   platform?: NodeJS.Platform;
   now?: () => Date;
   connectionTimeoutMs?: number;
+  syncTimeoutMs?: number;
   clientFactory?: (config: Sub2APIConfig) => ConnectionClient;
   dialog: {
     showSaveDialog(options: SaveDialogOptions): Promise<{ canceled: boolean; filePath?: string }>;
@@ -133,6 +136,40 @@ export function createServiceHandlers(deps: ServiceDependencies) {
     }
   }
 
+  async function syncOpenAIAccounts(): Promise<SyncOpenAIAccountsResponse> {
+    const saved = await store.run(() => {
+      store.requireWritable();
+      return store.getConfig();
+    });
+    if (!saved.base_url.trim() || !saved.api_key.trim()) {
+      throw new ValueError("请先在「连接与策略」填写并保存 Sub2API 地址与管理员密钥 / Token");
+    }
+    const deadline = new AbortController();
+    const timer = setTimeout(() => deadline.abort(), deps.syncTimeoutMs ?? deps.connectionTimeoutMs ?? 30_000);
+    let client: ConnectionClient | undefined;
+    try {
+      try {
+        client = clientFactory(saved);
+      } catch (error) {
+        if (error instanceof Sub2APIError) throw new ValueError(error.message, { cause: error });
+        throw error;
+      }
+      const items = await raceWithAbort(client.listOpenAIAccounts("", 200, deadline.signal), deadline.signal);
+      return {
+        base_url: saved.base_url,
+        synced_at: localTimestamp(now()).slice(0, 19).replace("T", " "),
+        accounts: items,
+      };
+    } catch (error) {
+      if (deadline.signal.aborted) throw new Sub2APIError("同步中转站账号超时，请重试。", 504);
+      if (error instanceof Sub2APIError || error instanceof ValueError) throw error;
+      throw new Sub2APIError("同步中转站账号失败，请重试。");
+    } finally {
+      clearTimeout(timer);
+      if (client?.close) await client.close().catch(() => {});
+    }
+  }
+
   return {
     [IPC_CHANNELS.HEALTH]: wrap(() => ({ ok: true as const, service, version })),
     [IPC_CHANNELS.STATE_GET]: wrap(() => store.run(() => ({
@@ -197,6 +234,7 @@ export function createServiceHandlers(deps: ServiceDependencies) {
       config: configResponse(await store.updateConfig(validate(schemas.configSchema, payload))),
     })),
     [IPC_CHANNELS.SUB2API_TEST]: wrap(testConnection),
+    [IPC_CHANNELS.SUB2API_SYNC_OPENAI_ACCOUNTS]: wrap(syncOpenAIAccounts),
     [IPC_CHANNELS.ACCOUNTS_CREATE]: wrap(async (payload) => ({
       account: serialize(await store.addAccount(validate(schemas.accountCreateSchema, payload))),
     })),

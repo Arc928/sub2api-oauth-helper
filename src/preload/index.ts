@@ -44,6 +44,7 @@ const api: OAuthHelperApi = {
 
   updateConfig: (payload) => invoke(IPC_CHANNELS.CONFIG_UPDATE, payload),
   testSub2APIConnection: (payload) => invoke(IPC_CHANNELS.SUB2API_TEST, payload ?? {}),
+  syncRemoteOpenAIAccounts: () => invoke(IPC_CHANNELS.SUB2API_SYNC_OPENAI_ACCOUNTS),
 
   createAccount: (payload) => invoke(IPC_CHANNELS.ACCOUNTS_CREATE, payload),
   previewBatchAccounts: (payload) => invoke(IPC_CHANNELS.ACCOUNTS_BATCH_PREVIEW, payload),

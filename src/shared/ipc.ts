@@ -28,6 +28,7 @@ import type {
   SerializedAccount,
   StartJobRequest,
   Sub2APIConfig,
+  SyncOpenAIAccountsResponse,
   TestConnectionRequest,
   TestConnectionResponse,
   TotpInfo,
@@ -46,6 +47,7 @@ export const IPC_CHANNELS = {
   STORAGE_IMPORT: "storage:import",
   CONFIG_UPDATE: "config:update",
   SUB2API_TEST: "sub2api:test",
+  SUB2API_SYNC_OPENAI_ACCOUNTS: "sub2api:syncOpenAIAccounts",
   ACCOUNTS_CREATE: "accounts:create",
   ACCOUNTS_BATCH_PREVIEW: "accounts:batchPreview",
   ACCOUNTS_BATCH_CREATE: "accounts:batchCreate",
@@ -86,6 +88,7 @@ export interface OAuthHelperApi {
 
   updateConfig(payload: Sub2APIConfig): Promise<{ config: ConfigResponse }>;
   testSub2APIConnection(payload?: TestConnectionRequest): Promise<TestConnectionResponse>;
+  syncRemoteOpenAIAccounts(): Promise<SyncOpenAIAccountsResponse>;
 
   createAccount(payload: AccountCreateRequest): Promise<{ account: SerializedAccount }>;
   previewBatchAccounts(payload: BatchImportRequest): Promise<BatchPreviewResponse>;

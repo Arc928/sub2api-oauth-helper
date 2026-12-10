@@ -360,10 +360,32 @@ export interface RemoteOpenAIAccount {
   platform?: string;
   type?: string;
   status?: string;
+  error_message?: string;
   schedulable?: boolean;
+  expires_at?: number | null;
+  auto_pause_on_expired?: boolean;
+  last_used_at?: string | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+  rate_limited_at?: string | null;
+  rate_limit_reset_at?: string | null;
+  overload_until?: string | null;
+  temp_unschedulable_until?: string | null;
+  temp_unschedulable_reason?: string;
+  proxy_id?: number | null;
+  group_ids?: number[];
+  concurrency?: number;
+  priority?: number;
+  credentials_status?: Record<string, boolean> | null;
   extra?: Record<string, unknown> | null;
   credentials?: Record<string, unknown> | null;
   [key: string]: unknown;
+}
+
+export interface SyncOpenAIAccountsResponse {
+  base_url: string;
+  synced_at: string;
+  accounts: RemoteOpenAIAccount[];
 }
 
 export interface ResourceTestSuccess<T> {
