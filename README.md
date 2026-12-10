@@ -8,14 +8,14 @@
 - **凭据不出本机**：配置、账号队列与中断批次状态以原子写方式保存在系统用户数据目录的 `state.json`（附带 `.bak` 备份）。`0600` 文件权限与 `0700` 目录权限仅适用于 macOS / Linux；Windows 不会自动设置等效的 NTFS ACL，多用户机器请自行限制数据目录的访问权限。可通过环境变量 `SUB2API_HELPER_DATA_PATH` 覆盖路径，或在应用左下角点击「打开数据目录」快速定位：
   - macOS：`~/Library/Application Support/sub2api-oauth-helper/state.json`
   - Windows：`%APPDATA%\sub2api-oauth-helper\state.json`
-- **无后台自动扫描**：仅在你点击「测试连接并加载分组/代理」或主动触发登录、核对、同步删除时请求 Sub2API。
+- **无后台自动扫描**：仅在你点击「测试连接并加载分组/代理」、「同步中转站状态」，或主动触发登录、核对、同步删除时请求 Sub2API。
 - **独立隔离、默认后台隐藏的真实 Chrome**：通过 `playwright-core` 启动本机真实 Chrome（`channel: "chrome"`，未安装时回退 Chromium），不随包内置 ~300 MB 浏览器。每个账号使用独立临时 `BrowserContext`（支持独立 HTTP/SOCKS 代理与鉴权）。默认开启「后台静默登录（`headless_login`）」：
   - **macOS**：通过 CDP 获取 Chrome 主进程 PID，使用 AppKit（JXA）隐藏并恢复原前台应用焦点（Dock 栏仍会显示图标）。
   - **Windows / 降级路径**：通过 CDP `Browser.setWindowBounds` 最小化与恢复窗口。
   - 可在「连接与策略」关闭静默登录，或在任务运行中随时点击「显示 Chrome 窗口」拉至前台。
 - **合规人机边界与同页热切**：遇到 Cloudflare / Turnstile 人机验证、邮箱验证码、未配置 2FA 密钥、需手动确认的工作区/授权页、跳转至非 OpenAI 第一方域名的登录页（如第三方 SSO），或表单提交/未知页面停留超时时，会自动暂停并**保留当前页面直接切到前台**（不重开浏览器、不重填表单、不重发验证码）；人机验证日志附带脱敏命中维度（`url`/`iframe`/`text`/`title`）。已封禁账号在隐藏模式下直接中止并关闭浏览器，不打扰前台。
 - **写前落盘（WAL）与核对恢复**：`exchange-code`、`apply-oauth-credentials`、`create-openai-account` 与 `DELETE` 写请求**绝不自动重试**；响应丢失或 HTTP `5xx`/`408` 转入 `reconcile_required`，支持基于 `oauth_helper_operation_id` 自动核对或人工确认。应用退出时优雅终止任务、关闭外部 Chrome 并将未完成项记为 `pending`，下次启动可一键「续跑未执行项」。
-- **桌面工作台 UI**：深/浅双主题（默认深色 Obsidian 风格），左侧导航栏区分四个视图：**工作台**（5 格 KPI + 账号队列 + 侧边实时登入控制台）、**录入账号**（单个添加 / 批量粘贴预览）、**连接与策略**（分组 Chips + 2×2 行为开关 + 按资源单独重试）、**配置与备份**（原生文件对话框导出/导入 + 拖拽 JSON）。
+- **桌面工作台 UI**：深/浅双主题（默认深色 Obsidian 风格），左侧导航栏区分四个视图：**工作台**（5 格 KPI + 账号队列 + 手动同步中转站 OAuth 状态/筛选/一键勾选未入库与异常账号/只读查看仅远端账号 + 侧边实时登入控制台）、**录入账号**（单个添加 / 批量粘贴预览）、**连接与策略**（分组 Chips + 2×2 行为开关 + 按资源单独重试）、**配置与备份**（原生文件对话框导出/导入 + 拖拽 JSON）。
 
 ## 环境要求
 
