@@ -177,6 +177,11 @@ export function createMockApi(initialState?: Partial<AppStateResponse>): MockApi
       proxies: [],
       openai_accounts: [],
     })),
+    syncRemoteOpenAIAccounts: vi.fn(async () => ({
+      base_url: state.config.base_url,
+      synced_at: "2026-12-10 20:00:00",
+      accounts: [],
+    })),
     createAccount: vi.fn(async (payload) => ({
       account: makeAccount({
         id: "new-1",
