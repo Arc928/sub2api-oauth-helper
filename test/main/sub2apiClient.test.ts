@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   OAUTH_OPERATION_KEY, Sub2APIClient, Sub2APIError, UncertainRemoteResult, type HttpRequest, type HttpResponse,
 } from "../../src/main/sub2apiClient";
+import type { RemoteOpenAIAccount } from "../../src/shared/types";
 import { config, deferred, email } from "./fixtures";
 
 const ok = (data: unknown): HttpResponse => ({ statusCode: 200, body: JSON.stringify({ code: 0, data }) });
@@ -113,6 +114,36 @@ it("scans the full catalog and detects case-insensitive ambiguity across pages",
   expect(request.mock.calls.map(([{ url }]) => url.searchParams.get("page"))).toEqual(["1", "2"]);
   duplicate = true;
   await expect(client.findOpenAIAccountByEmail(email)).rejects.toMatchObject({ statusCode: 409, message: expect.stringMatching(/#11.*#73/) });
+});
+
+it("preserves Wei-Shaw AccountListItem status fields across OpenAI OAuth account pages", async () => {
+  const accounts: RemoteOpenAIAccount[] = [{
+    ...account(11), status: "error", error_message: "expired token", schedulable: false,
+    expires_at: 1_797_000_000, auto_pause_on_expired: true, last_used_at: "2026-12-08T15:00:00Z",
+    created_at: "2026-12-01T08:00:00Z", updated_at: "2026-12-08T15:40:00Z",
+    rate_limited_at: "2026-12-08T15:30:00Z", rate_limit_reset_at: "2026-12-08T16:30:00Z",
+    overload_until: "2026-12-08T15:55:00Z", temp_unschedulable_until: "2026-12-08T16:00:00Z",
+    temp_unschedulable_reason: "upstream overload", proxy_id: 31, group_ids: [2, 5], concurrency: 0, priority: 0,
+    credentials_status: { access_token: true, refresh_token: false },
+    extra: { email, usage: { remaining: 0 } },
+    credentials: { email, access_token: "remote-token", expires_at: "2026-12-08T16:00:00Z" },
+  }, {
+    ...account(73), status: "active", error_message: "", schedulable: true, expires_at: null,
+    auto_pause_on_expired: false, last_used_at: null, created_at: null, updated_at: null,
+    rate_limited_at: null, rate_limit_reset_at: null, overload_until: null, temp_unschedulable_until: null,
+    temp_unschedulable_reason: "", proxy_id: null, group_ids: [], concurrency: 3, priority: 50,
+    credentials_status: null, extra: null, credentials: null,
+  }];
+  const { client, request } = setup(({ url }) => {
+    const page = Number(url.searchParams.get("page"));
+    expect(Object.fromEntries(url.searchParams)).toEqual({
+      platform: "openai", type: "oauth", lite: "true", page_size: "200", page: String(page),
+    });
+    return ok({ items: [accounts[page - 1]], page, page_size: 1, pages: 2, total: 2 });
+  });
+
+  expect(await client.listOpenAIAccounts("", 200)).toEqual(accounts);
+  expect(request.mock.calls.map(([{ url }]) => url.searchParams.get("page"))).toEqual(["1", "2"]);
 });
 
 it.each([
