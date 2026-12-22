@@ -9,7 +9,7 @@ describe("AccountQueue & Workbench contracts", () => {
     vi.useRealTimers();
   });
 
-  it("shows separate banned stat/filter/pill and keeps banned accounts manageable while idle", async () => {
+  it("distinguishes banned and failed results without hiding either account while idle", async () => {
     const user = userEvent.setup();
     const bannedAcct = makeAccount({
       id: "blocked",
@@ -40,10 +40,8 @@ describe("AccountQueue & Workbench contracts", () => {
     expect(screen.getByTestId("stat-banned")).toHaveTextContent("1");
     expect(screen.getByTestId("stat-failed")).toHaveTextContent("1");
 
-    // Click banned filter pill
-    await user.click(screen.getByRole("tab", { name: /已封禁/ }));
-    expect(screen.getByText("banned@example.com")).toBeInTheDocument();
-    expect(screen.queryByText("failed@example.com")).not.toBeInTheDocument();
+    expect(screen.getByText("failed@example.com").closest("tr")).toHaveTextContent("失败");
+    expect(within(screen.getByRole("region", { name: "账号概览" })).queryByRole("button")).toBeNull();
 
     const row = screen.getByText("banned@example.com").closest("tr")!;
     expect(row.querySelector(".pill-banned")).toHaveTextContent("已封禁");
@@ -52,14 +50,12 @@ describe("AccountQueue & Workbench contracts", () => {
     expect(within(row).getByRole("button", { name: /删除/ })).not.toBeDisabled();
 
     // Single delete invokes local deleteAccount only, never deleteBannedAccounts
+    api.getState.mockResolvedValueOnce(makeState({ accounts: [failedAcct] }));
     await user.click(within(row).getByRole("button", { name: /删除/ }));
     expect(api.deleteAccount).toHaveBeenCalledWith("blocked");
     expect(api.deleteBannedAccounts).not.toHaveBeenCalled();
-
-    // Switch to error filter
-    await user.click(screen.getByRole("tab", { name: /失败/ }));
+    await waitFor(() => expect(screen.queryByText("banned@example.com")).not.toBeInTheDocument());
     expect(screen.getByText("failed@example.com")).toBeInTheDocument();
-    expect(screen.queryByText("banned@example.com")).not.toBeInTheDocument();
   });
 
   it("transitions active and queued rows to final result pills as batch snapshots arrive", async () => {
@@ -261,7 +257,9 @@ describe("AccountQueue & Workbench contracts", () => {
 
     // Only deleted selection ("a") cleared; "b" and "c" remain selected
     await user.click(within(dialog).getByRole("button", { name: "关闭" }));
-    expect(screen.getByTestId("selected-hint")).toHaveTextContent("已勾选 2 个账号");
+    expect(screen.getByLabelText("选择 b<script>@example.com")).toBeChecked();
+    expect(screen.getByLabelText("选择 c@example.com")).toBeChecked();
+    expect(screen.getByTestId("btn-batch-run")).toHaveTextContent("批量登入选中 (2)");
   });
 
   it("supports retry-save, reconcile (with 409 inline message), resolve dialog, and retry-scheduling actions", async () => {

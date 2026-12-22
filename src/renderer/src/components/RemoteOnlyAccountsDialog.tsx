@@ -5,6 +5,7 @@ import type {
   RemoteHealthCategory,
   RemoteOnlyAccountItem,
 } from "@renderer/lib/remoteSync";
+import { RemoteAccountMetrics } from "./RemoteAccountMetrics";
 
 export interface RemoteOnlyAccountsDialogProps {
   open: boolean;
@@ -84,6 +85,7 @@ export function RemoteOnlyAccountsDialog({
         item.health.label,
         item.health.detail,
         item.health.planType,
+        item.health.groupLabel,
         errMsg,
       ]
         .join(" ")
@@ -146,7 +148,7 @@ export function RemoteOnlyAccountsDialog({
                 type="text"
                 className="search-input"
                 aria-label="筛选仅中转站账号"
-                placeholder="筛选邮箱 / 名称 / #ID / 错误信息..."
+                placeholder="筛选邮箱 / 名称 / 分组 / #ID / 错误信息..."
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
               />
@@ -226,6 +228,7 @@ export function RemoteOnlyAccountsDialog({
                       </button>
                     )}
                   </div>
+                  <RemoteAccountMetrics account={account} health={health} />
                 </li>
               ))}
             </ul>

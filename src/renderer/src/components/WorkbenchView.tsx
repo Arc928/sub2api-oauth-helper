@@ -1,5 +1,4 @@
 import { useMemo, type JSX } from "react";
-import clsx from "clsx";
 import { Ban, CheckCircle2, KeyRound, Users, XCircle } from "lucide-react";
 import type {
   JobControlAction,
@@ -14,7 +13,7 @@ import type {
   RemoteSyncComputation,
   RemoteSyncSessionState,
 } from "@renderer/lib/remoteSync";
-import { AccountQueue, type AccountStatusFilter } from "./AccountQueue";
+import { AccountQueue } from "./AccountQueue";
 import { LoginConsole } from "./LoginConsole";
 
 export interface WorkbenchViewProps {
@@ -25,7 +24,6 @@ export interface WorkbenchViewProps {
   storageBlocked: boolean;
   elapsedSeconds: number;
   searchQuery: string;
-  statusFilter: AccountStatusFilter;
   remoteSync: RemoteSyncSessionState;
   remoteSyncComputation: RemoteSyncComputation | null;
   remoteFilter: RemoteStatusFilter;
@@ -35,8 +33,9 @@ export interface WorkbenchViewProps {
   jobMsg: { text: string; isError: boolean } | null;
   busyControl: string | null;
   onSearchChange: (value: string) => void;
-  onStatusFilterChange: (filter: AccountStatusFilter) => void;
   onRemoteFilterChange: (filter: RemoteStatusFilter) => void;
+  autoSyncEnabled: boolean;
+  onToggleAutoSync?: () => void;
   onSyncRemoteAccounts: () => void;
   onSelectNeedsLogin: (entryIds: string[]) => void;
   onOpenRemoteOnlyDialog: () => void;
@@ -60,7 +59,7 @@ export interface WorkbenchViewProps {
 }
 
 export function WorkbenchView(props: WorkbenchViewProps): JSX.Element {
-  const { accounts, job, statusFilter, onStatusFilterChange } = props;
+  const { accounts, job } = props;
 
   const stats = useMemo(() => {
     let withTotp = 0;
@@ -81,11 +80,7 @@ export function WorkbenchView(props: WorkbenchViewProps): JSX.Element {
     <div className="workbench-view">
       {/* Compact 5-Tile KPI Strip */}
       <section className="kpi-strip" aria-label="账号概览">
-        <button
-          type="button"
-          className={clsx("kpi-tile", statusFilter === "all" && "is-active")}
-          onClick={() => onStatusFilterChange("all")}
-        >
+        <div className="kpi-tile">
           <span className="kpi-meta">
             <span className="kpi-label">本地账号</span>
             <span className="kpi-value mono" data-testid="stat-total">
@@ -95,13 +90,9 @@ export function WorkbenchView(props: WorkbenchViewProps): JSX.Element {
           <span className="kpi-icon" aria-hidden="true">
             <Users size={15} />
           </span>
-        </button>
+        </div>
 
-        <button
-          type="button"
-          className="kpi-tile"
-          onClick={() => onStatusFilterChange("all")}
-        >
+        <div className="kpi-tile">
           <span className="kpi-meta">
             <span className="kpi-label">已配 2FA</span>
             <span className="kpi-value mono tone-accent" data-testid="stat-totp">
@@ -111,13 +102,9 @@ export function WorkbenchView(props: WorkbenchViewProps): JSX.Element {
           <span className="kpi-icon" aria-hidden="true">
             <KeyRound size={15} />
           </span>
-        </button>
+        </div>
 
-        <button
-          type="button"
-          className={clsx("kpi-tile", statusFilter === "success" && "is-active")}
-          onClick={() => onStatusFilterChange("success")}
-        >
+        <div className="kpi-tile">
           <span className="kpi-meta">
             <span className="kpi-label">最近成功</span>
             <span className="kpi-value mono tone-success" data-testid="stat-success">
@@ -127,13 +114,9 @@ export function WorkbenchView(props: WorkbenchViewProps): JSX.Element {
           <span className="kpi-icon" aria-hidden="true">
             <CheckCircle2 size={15} />
           </span>
-        </button>
+        </div>
 
-        <button
-          type="button"
-          className={clsx("kpi-tile", statusFilter === "error" && "is-active")}
-          onClick={() => onStatusFilterChange("error")}
-        >
+        <div className="kpi-tile">
           <span className="kpi-meta">
             <span className="kpi-label">最近失败</span>
             <span className="kpi-value mono tone-danger" data-testid="stat-failed">
@@ -143,13 +126,9 @@ export function WorkbenchView(props: WorkbenchViewProps): JSX.Element {
           <span className="kpi-icon" aria-hidden="true">
             <XCircle size={15} />
           </span>
-        </button>
+        </div>
 
-        <button
-          type="button"
-          className={clsx("kpi-tile", statusFilter === "banned" && "is-active")}
-          onClick={() => onStatusFilterChange("banned")}
-        >
+        <div className="kpi-tile">
           <span className="kpi-meta">
             <span className="kpi-label">已封禁</span>
             <span className="kpi-value mono tone-banned" data-testid="stat-banned">
@@ -159,7 +138,7 @@ export function WorkbenchView(props: WorkbenchViewProps): JSX.Element {
           <span className="kpi-icon" aria-hidden="true">
             <Ban size={15} />
           </span>
-        </button>
+        </div>
       </section>
 
       {/* Split Workspace: Account Queue + Docked Login Console */}
@@ -170,7 +149,6 @@ export function WorkbenchView(props: WorkbenchViewProps): JSX.Element {
           storageBlocked={props.storageBlocked}
           elapsedSeconds={props.elapsedSeconds}
           searchQuery={props.searchQuery}
-          statusFilter={props.statusFilter}
           remoteSync={props.remoteSync}
           remoteSyncComputation={props.remoteSyncComputation}
           remoteFilter={props.remoteFilter}
@@ -178,8 +156,9 @@ export function WorkbenchView(props: WorkbenchViewProps): JSX.Element {
           reconcileMessages={props.reconcileMessages}
           busyResultIds={props.busyResultIds}
           onSearchChange={props.onSearchChange}
-          onStatusFilterChange={props.onStatusFilterChange}
           onRemoteFilterChange={props.onRemoteFilterChange}
+          autoSyncEnabled={props.autoSyncEnabled}
+          onToggleAutoSync={props.onToggleAutoSync}
           onSyncRemoteAccounts={props.onSyncRemoteAccounts}
           onSelectNeedsLogin={props.onSelectNeedsLogin}
           onOpenRemoteOnlyDialog={props.onOpenRemoteOnlyDialog}

@@ -3,6 +3,7 @@ import clsx from "clsx";
 import {
   CheckSquare,
   Cloud,
+  Pause,
   Pencil,
   Play,
   Plus,
@@ -29,23 +30,7 @@ import type {
   RemoteSyncSessionState,
   RemoteSyncSummary,
 } from "@renderer/lib/remoteSync";
-
-export type AccountStatusFilter =
-  | "all"
-  | "idle"
-  | "success"
-  | "error"
-  | "banned"
-  | "attention";
-
-const FILTER_DEFS: Array<{ key: AccountStatusFilter; label: string }> = [
-  { key: "all", label: "全部" },
-  { key: "idle", label: "未运行" },
-  { key: "success", label: "成功" },
-  { key: "error", label: "失败" },
-  { key: "banned", label: "已封禁" },
-  { key: "attention", label: "待处理" },
-];
+import { RemoteAccountMetrics } from "./RemoteAccountMetrics";
 
 const REMOTE_FILTER_DEFS: Array<{
   key: RemoteStatusFilter;
@@ -68,7 +53,6 @@ export interface AccountQueueProps {
   storageBlocked: boolean;
   elapsedSeconds: number;
   searchQuery: string;
-  statusFilter: AccountStatusFilter;
   remoteSync: RemoteSyncSessionState;
   remoteSyncComputation: RemoteSyncComputation | null;
   remoteFilter: RemoteStatusFilter;
@@ -76,8 +60,9 @@ export interface AccountQueueProps {
   reconcileMessages: ReadonlyMap<string, string>;
   busyResultIds: ReadonlySet<string>;
   onSearchChange: (value: string) => void;
-  onStatusFilterChange: (filter: AccountStatusFilter) => void;
   onRemoteFilterChange: (filter: RemoteStatusFilter) => void;
+  autoSyncEnabled: boolean;
+  onToggleAutoSync?: () => void;
   onSyncRemoteAccounts: () => void;
   onSelectNeedsLogin: (entryIds: string[]) => void;
   onOpenRemoteOnlyDialog: () => void;
@@ -95,31 +80,12 @@ export interface AccountQueueProps {
   onOpenResolve: (entry: SerializedAccount) => void;
 }
 
-function matchesStatusFilter(
-  entry: SerializedAccount,
-  job: JobStatus | null,
-  filter: AccountStatusFilter,
-): boolean {
-  if (filter === "all") return true;
-  const { pending, result, status } = getAccountOutcome(entry, job);
-  if (filter === "attention") {
-    return (
-      Boolean(pending) ||
-      status === "reconcile_required" ||
-      (result?.stage === "written" && result.scheduling === "pending")
-    );
-  }
-  if (filter === "idle") return !status;
-  return status === filter;
-}
-
 export function AccountQueue({
   accounts,
   job,
   storageBlocked,
   elapsedSeconds,
   searchQuery,
-  statusFilter,
   remoteSync,
   remoteSyncComputation,
   remoteFilter,
@@ -127,8 +93,9 @@ export function AccountQueue({
   reconcileMessages,
   busyResultIds,
   onSearchChange,
-  onStatusFilterChange,
   onRemoteFilterChange,
+  autoSyncEnabled,
+  onToggleAutoSync,
   onSyncRemoteAccounts,
   onSelectNeedsLogin,
   onOpenRemoteOnlyDialog,
@@ -147,36 +114,10 @@ export function AccountQueue({
 }: AccountQueueProps): JSX.Element {
   const selectAllRef = useRef<HTMLInputElement | null>(null);
 
-  const filterCounts = useMemo(() => {
-    const counts: Record<AccountStatusFilter, number> = {
-      all: accounts.length,
-      idle: 0,
-      success: 0,
-      error: 0,
-      banned: 0,
-      attention: 0,
-    };
-    for (const entry of accounts) {
-      const { pending, result, status } = getAccountOutcome(entry, job);
-      if (!status) counts.idle++;
-      if (status === "success") counts.success++;
-      if (status === "error") counts.error++;
-      if (status === "banned") counts.banned++;
-      if (
-        Boolean(pending) ||
-        status === "reconcile_required" ||
-        (result?.stage === "written" && result.scheduling === "pending")
-      ) {
-        counts.attention++;
-      }
-    }
-    return counts;
-  }, [accounts, job]);
-
   const visibleAccounts = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
+    if (!q && (!remoteSyncComputation || remoteFilter === "all")) return accounts;
     return accounts.filter((entry) => {
-      if (!matchesStatusFilter(entry, job, statusFilter)) return false;
       const remoteMatch = remoteSyncComputation?.byEntryId.get(entry.id) ?? null;
       if (remoteSyncComputation && remoteFilter !== "all") {
         if (remoteMatch?.category !== remoteFilter) return false;
@@ -194,13 +135,14 @@ export function AccountQueue({
           ? `#${remoteMatch.remoteAccountId}`
           : "",
         remoteMatch?.remoteAccount?.name ?? "",
+        remoteMatch?.remoteHealth?.groupLabel ?? "",
         ...conflictTokens,
       ]
         .join(" ")
         .toLowerCase();
       return hay.includes(q);
     });
-  }, [accounts, job, statusFilter, remoteSyncComputation, remoteFilter, searchQuery]);
+  }, [accounts, remoteSyncComputation, remoteFilter, searchQuery]);
 
   const selectableNeedsLoginIds = useMemo(() => {
     if (!remoteSyncComputation) return [];
@@ -222,16 +164,16 @@ export function AccountQueue({
     return ids;
   }, [accounts, job, remoteSyncComputation]);
 
-  const allBanned = useMemo(
-    () => accounts.filter((entry) => getAccountOutcome(entry, job).status === "banned"),
-    [accounts, job],
-  );
-  const selectedBanned = useMemo(
-    () => allBanned.filter((entry) => selectedIds.has(entry.id)),
-    [allBanned, selectedIds],
-  );
-  const bannedTargets = selectedBanned.length > 0 ? selectedBanned : allBanned;
-  const showDeleteBannedBtn = allBanned.length > 0 || statusFilter === "banned";
+  const { bannedCount, selectedBannedCount } = useMemo(() => {
+    let bannedCount = 0;
+    let selectedBannedCount = 0;
+    for (const entry of accounts) {
+      if (getAccountOutcome(entry, job).status !== "banned") continue;
+      bannedCount++;
+      if (selectedIds.has(entry.id)) selectedBannedCount++;
+    }
+    return { bannedCount, selectedBannedCount };
+  }, [accounts, job, selectedIds]);
 
   const activeJob = job?.running ? job : null;
   const pendingIds = useMemo(() => {
@@ -261,21 +203,13 @@ export function AccountQueue({
   const locked = Boolean(job?.running || storageBlocked);
   const isSyncing = remoteSync.status === "syncing";
   const showRemoteColumn = remoteSyncComputation !== null;
-  const deleteBannedDisabled = bannedTargets.length === 0 || locked;
   const batchRunDisabled = selectedIds.size === 0 || locked;
 
-  const remoteStatusLabel = isSyncing
-    ? "正在同步中转站…"
-    : remoteSync.status === "error"
-      ? "中转站同步失败"
-      : "中转站已同步";
-  const remoteDotTone = isSyncing
-    ? "tone-info"
-    : remoteSync.status === "error" || Boolean(remoteSync.error)
-      ? "tone-danger"
-      : remoteSync.stale
-        ? "tone-warning"
-        : "tone-success";
+  const remoteStatusLabel = remoteSync.error
+    ? showRemoteColumn ? "同步失败，保留上次数据" : "中转站同步失败"
+    : showRemoteColumn ? "中转站已同步" : "正在同步中转站…";
+  const remoteDotTone = remoteSync.error ? "tone-danger"
+    : remoteSync.stale ? "tone-warning" : showRemoteColumn ? "tone-success" : "tone-info";
 
   return (
     <section className="queue-pane" aria-label="本地账号队列">
@@ -287,7 +221,7 @@ export function AccountQueue({
               type="text"
               className="search-input"
               aria-label="筛选账号"
-              placeholder="筛选邮箱 / 名称 / #ID..."
+              placeholder="筛选邮箱 / 名称 / 分组 / #ID..."
               value={searchQuery}
               onChange={(e) => onSearchChange(e.target.value)}
             />
@@ -308,24 +242,36 @@ export function AccountQueue({
             onClick={onSyncRemoteAccounts}
           >
             <RefreshCw size={13} className={clsx(isSyncing && "spin-icon")} />
-            <span>{isSyncing ? "同步中…" : "同步中转站状态"}</span>
+            <span>{onToggleAutoSync ? "立即同步" : "同步中转站状态"}</span>
           </button>
+          {onToggleAutoSync && (
+            <button
+              type="button"
+              className="btn btn-ghost btn-xs auto-sync-toggle"
+              aria-label={autoSyncEnabled ? "暂停自动同步" : "恢复自动同步"}
+              title={autoSyncEnabled ? "暂停自动同步" : "恢复每 5 秒自动同步"}
+              onClick={onToggleAutoSync}
+            >
+              {autoSyncEnabled ? <Pause size={11} /> : <Play size={11} />}
+              {autoSyncEnabled ? "每 5 秒同步" : "自动同步已暂停"}
+            </button>
+          )}
         </div>
 
         <div className="queue-toolbar-right">
-          {showDeleteBannedBtn && (
+          {bannedCount > 0 && (
             <button
               type="button"
               className="btn btn-danger btn-sm"
               data-testid="btn-delete-banned"
-              disabled={deleteBannedDisabled}
+              disabled={locked}
               onClick={onOpenDeleteBanned}
             >
               <Trash2 size={13} />
               <span>
-                {selectedBanned.length > 0
-                  ? `删除选中已封禁 (${selectedBanned.length})`
-                  : `批量删除已封禁 (${allBanned.length})`}
+                {selectedBannedCount > 0
+                  ? `删除选中已封禁 (${selectedBannedCount})`
+                  : `批量删除已封禁 (${bannedCount})`}
               </span>
             </button>
           )}
@@ -364,7 +310,10 @@ export function AccountQueue({
                   className="meta-chip mono"
                   title={`最近同步时间：${remoteSync.syncedAt}`}
                 >
-                  {remoteSync.syncedAt}
+                  <time dateTime={remoteSync.syncedAt.replace(" ", "T")}>
+                    <span className="remote-sync-date">{remoteSync.syncedAt.slice(0, -8)}</span>
+                    {remoteSync.syncedAt.slice(-8)}
+                  </time>
                 </span>
               )}
               {remoteSyncComputation && (
@@ -375,7 +324,7 @@ export function AccountQueue({
               )}
               {remoteSync.stale && (
                 <span className="pill pill-warning" data-testid="remote-sync-stale">
-                  队列已变更，建议重新同步
+                  {autoSyncEnabled ? "队列已变更，等待同步" : "队列已变更，建议重新同步"}
                 </span>
               )}
             </div>
@@ -458,31 +407,8 @@ export function AccountQueue({
         </div>
       )}
 
-      <div className="filter-strip">
-        <div className="filter-pills" role="tablist" aria-label="账号状态筛选">
-          {FILTER_DEFS.map((item) => (
-            <button
-              key={item.key}
-              type="button"
-              role="tab"
-              aria-selected={statusFilter === item.key}
-              className={clsx("filter-pill", statusFilter === item.key && "is-active")}
-              data-filter={item.key}
-              onClick={() => onStatusFilterChange(item.key)}
-            >
-              <span>{item.label}</span>
-              <span className="filter-pill-count mono">{filterCounts[item.key]}</span>
-            </button>
-          ))}
-        </div>
-
-        <span className="selection-hint" data-testid="selected-hint">
-          {selectedIds.size > 0 ? `已勾选 ${selectedIds.size} 个账号` : "未勾选账号"}
-        </span>
-      </div>
-
       <div className="table-scroll">
-        <table className="account-table">
+        <table className={clsx("account-table", showRemoteColumn && "has-remote")}>
           <thead>
             <tr>
               <th className="col-check">
@@ -805,6 +731,12 @@ export function AccountQueue({
                         </button>
                       </div>
                     </td>
+
+                    {remoteMatch?.remoteHealth && remoteMatch.remoteAccount && (
+                      <td className="col-remote-metrics">
+                        <RemoteAccountMetrics account={remoteMatch.remoteAccount} health={remoteMatch.remoteHealth} />
+                      </td>
+                    )}
                   </tr>
                 );
               })

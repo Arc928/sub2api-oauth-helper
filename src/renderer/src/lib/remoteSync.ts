@@ -1,5 +1,5 @@
 import { isPlainObject } from "@shared/backupInspect";
-import type { RemoteOpenAIAccount, SerializedAccount } from "@shared/types";
+import type { RemoteGroup, RemoteOpenAIAccount, SerializedAccount } from "@shared/types";
 import type { SemanticTone } from "@renderer/lib/format";
 
 export type RemoteHealthCategory = "healthy" | "error" | "paused" | "limited";
@@ -14,8 +14,18 @@ export type RemoteMatchKind =
   | "ambiguous"
   | "email_mismatch";
 
+export interface RemoteUsageWindow {
+  label: "5h" | "7d";
+  percent: number;
+  resetAt: string;
+}
+
 export interface RemoteAccountHealth {
   category: RemoteHealthCategory;
+  groupLabel: string;
+  usageWindows: RemoteUsageWindow[];
+  usageUpdatedAt: string;
+  sessionWindow: string;
   label: string;
   tone: SemanticTone;
   detail: string;
@@ -70,6 +80,7 @@ export interface RemoteSyncSessionState {
   connSig: string;
   syncedAt: string | null;
   accounts: RemoteOpenAIAccount[];
+  groups?: RemoteGroup[];
   error: string;
   stale: boolean;
 }
@@ -147,9 +158,57 @@ export function parseTimestampMs(value: unknown): number | null {
   return null;
 }
 
+function remoteGroupLabel(account: RemoteOpenAIAccount, names?: ReadonlyMap<number, string>): string {
+  const inline = Array.isArray(account.groups) ? account.groups : [];
+  const ids = account.group_ids?.length ? account.group_ids : inline.map((group) => group.id);
+  if (!Array.isArray(ids) || !ids.length) return "未分组";
+  return ids.map((id) => {
+    const name = names?.get(id) || inline.find((group) => group.id === id)?.name;
+    return name ? `${name} #${id}` : `#${id}`;
+  }).join(" · ");
+}
+
+function timestampLabel(value: unknown): string {
+  const ms = parseTimestampMs(value);
+  return ms === null ? "" : formatLocalDateTime(ms);
+}
+
+// Read relay observations only. Fetching /usage can initiate upstream model probes.
+function remoteUsage(account: RemoteOpenAIAccount, nowMs: number) {
+  const extra = account.extra;
+  const observed = parseTimestampMs(extra?.codex_usage_updated_at);
+  const usageWindows: RemoteUsageWindow[] = [];
+  for (const label of ["5h", "7d"] as const) {
+    const raw = extra?.[`codex_${label}_used_percent`];
+    const percent = typeof raw === "string" && raw.trim() ? Number(raw) : raw;
+    if (typeof percent !== "number" || !Number.isFinite(percent) || percent < 0) continue;
+    let reset = parseTimestampMs(extra?.[`codex_${label}_reset_at`]);
+    if (reset === null && observed !== null) {
+      const seconds = Number(extra?.[`codex_${label}_reset_after_seconds`]);
+      if (Number.isFinite(seconds) && seconds > 0) reset = observed + seconds * 1000;
+    }
+    usageWindows.push({
+      label,
+      percent: reset !== null && reset <= nowMs ? 0 : percent,
+      resetAt: reset === null ? "" : formatLocalDateTime(reset),
+    });
+  }
+  const sessionWindow = [
+    account.session_window_status,
+    [timestampLabel(account.session_window_start), timestampLabel(account.session_window_end)]
+      .filter(Boolean).join(" → "),
+  ].filter(Boolean).join(" · ");
+  return {
+    usageWindows,
+    usageUpdatedAt: observed === null ? "" : formatLocalDateTime(observed),
+    sessionWindow,
+  };
+}
+
 export function classifyRemoteAccount(
   account: RemoteOpenAIAccount,
   nowMs = Date.now(),
+  groupNames?: ReadonlyMap<number, string>,
 ): RemoteAccountHealth {
   const status = typeof account.status === "string" ? account.status.trim().toLowerCase() : "";
   const errorMessage =
@@ -174,6 +233,8 @@ export function classifyRemoteAccount(
   const formattedExpiry = accountExpiresMs !== null ? formatLocalDateTime(accountExpiresMs) : "";
 
   const base = {
+    groupLabel: remoteGroupLabel(account, groupNames),
+    ...remoteUsage(account, nowMs),
     displayEmail,
     planType,
     tokenExpiresAt,
@@ -305,7 +366,12 @@ export function computeRemoteAccountSync(
   localAccounts: readonly SerializedAccount[],
   remoteAccounts: readonly RemoteOpenAIAccount[],
   nowMs = Date.now(),
+  groups?: readonly RemoteGroup[],
 ): RemoteSyncComputation {
+  const groupNames = new Map<number, string>();
+  for (const group of groups ?? []) {
+    if (typeof group.name === "string" && group.name.trim()) groupNames.set(group.id, group.name.trim());
+  }
   const remoteById = new Map<number, RemoteOpenAIAccount>();
   const remoteByEmail = new Map<string, RemoteOpenAIAccount[]>();
 
@@ -322,7 +388,7 @@ export function computeRemoteAccountSync(
   const getHealth = (remote: RemoteOpenAIAccount): RemoteAccountHealth => {
     const cached = healthCache.get(remote.id);
     if (cached) return cached;
-    const computed = classifyRemoteAccount(remote, nowMs);
+    const computed = classifyRemoteAccount(remote, nowMs, groupNames);
     healthCache.set(remote.id, computed);
     return computed;
   };

@@ -52,7 +52,6 @@ import {
 } from "@renderer/lib/remoteSync";
 import { applyTheme, loadInitialTheme, type AppTheme } from "@renderer/lib/theme";
 import { AccountEntryView } from "@renderer/components/AccountEntryView";
-import type { AccountStatusFilter } from "@renderer/components/AccountQueue";
 import { BackupView } from "@renderer/components/BackupView";
 import {
   buildDeleteBannedSummary,
@@ -72,6 +71,7 @@ import { WorkbenchView } from "@renderer/components/WorkbenchView";
 
 const SUB2API_DATALIST_ID = "sub2api-accounts-datalist";
 const MAX_LOG_EVENTS = 1000;
+const REMOTE_SYNC_INTERVAL_MS = 5000;
 
 function getConnectionSignature(
   cfg: Pick<Sub2APIConfig, "base_url" | "auth_mode" | "api_key"> | null | undefined,
@@ -159,12 +159,12 @@ function DesktopWorkbenchApp({ api, initialView }: DesktopWorkbenchAppProps): JS
   );
   const remoteSyncRef = useRef<RemoteSyncSessionState>(remoteSync);
   const remoteSyncRequestIdRef = useRef(0);
+  const [autoSyncEnabled, setAutoSyncEnabled] = useState(true);
   const [remoteFilter, setRemoteFilter] = useState<RemoteStatusFilter>("all");
   const [remoteOnlyDialogOpen, setRemoteOnlyDialogOpen] = useState(false);
 
   // Queue state
   const [searchQuery, setSearchQuery] = useState("");
-  const [statusFilter, setStatusFilter] = useState<AccountStatusFilter>("all");
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [reconcileMessages, setReconcileMessages] = useState<Map<string, string>>(
     () => new Map(),
@@ -489,16 +489,11 @@ function DesktopWorkbenchApp({ api, initialView }: DesktopWorkbenchAppProps): JS
     [savedConfig],
   );
 
+  const hasRemoteSnapshot = remoteSync.syncedAt !== null && remoteSync.connSig === savedConnSig;
   const remoteSyncComputation = useMemo(() => {
-    const hasReadySnapshot =
-      remoteSync.status === "ready" ||
-      (remoteSync.status === "syncing" &&
-        remoteSync.syncedAt !== null &&
-        Boolean(savedConnSig) &&
-        remoteSync.connSig === savedConnSig);
-    if (!hasReadySnapshot) return null;
-    return computeRemoteAccountSync(accounts, remoteSync.accounts);
-  }, [accounts, remoteSync, savedConnSig]);
+    if (!hasRemoteSnapshot) return null;
+    return computeRemoteAccountSync(accounts, remoteSync.accounts, Date.now(), remoteSync.groups);
+  }, [accounts, hasRemoteSnapshot, remoteSync.accounts, remoteSync.groups]);
 
   useEffect(() => {
     if (
@@ -613,6 +608,7 @@ function DesktopWorkbenchApp({ api, initialView }: DesktopWorkbenchAppProps): JS
           connSig: nextSavedSig,
           syncedAt: formatLocalNow(),
           accounts: connectionResultsRef.current.openai_accounts.items,
+          groups: connectionResultsRef.current.groups?.ok ? connectionResultsRef.current.groups.items : undefined,
           error: "",
           stale: false,
         });
@@ -649,38 +645,24 @@ function DesktopWorkbenchApp({ api, initialView }: DesktopWorkbenchAppProps): JS
     clearRemoteSync();
   }, [clearRemoteSync]);
 
-  const handleSyncRemoteAccounts = useCallback(async () => {
+  const handleSyncRemoteAccounts = useCallback(async (trigger: "manual" | "auto") => {
     if (remoteSyncRef.current.status === "syncing" || storageBlocked) return;
     const currentSaved = savedConfigRef.current;
     if (!currentSaved?.base_url?.trim() || !currentSaved.has_api_key) {
+      if (trigger === "auto") return;
       const msg = "请先在「连接与策略」填写并保存 Sub2API 地址与管理员密钥 / Token";
-      updateRemoteSync({
-        status: "error",
-        baseUrl: "",
-        connSig: "",
-        syncedAt: null,
-        accounts: [],
-        error: msg,
-        stale: false,
-      });
+      updateRemoteSync({ ...createInitialRemoteSyncState(), status: "error", error: msg });
       showToast(msg, "err");
       return;
     }
 
     const connSig = getConnectionSignature(currentSaved);
     const reqId = ++remoteSyncRequestIdRef.current;
-    const prev = remoteSyncRef.current;
-    const canPreservePrev = prev.status === "ready" && prev.connSig === connSig;
+    const prev = remoteSyncRef.current.connSig === connSig
+      ? remoteSyncRef.current
+      : { ...createInitialRemoteSyncState(), connSig, baseUrl: normalizeBaseUrl(currentSaved.base_url) };
 
-    updateRemoteSync({
-      status: "syncing",
-      baseUrl: canPreservePrev ? prev.baseUrl : normalizeBaseUrl(currentSaved.base_url),
-      connSig,
-      syncedAt: canPreservePrev ? prev.syncedAt : null,
-      accounts: canPreservePrev ? prev.accounts : [],
-      error: "",
-      stale: canPreservePrev ? prev.stale : false,
-    });
+    updateRemoteSync({ ...prev, status: "syncing" });
 
     try {
       const res = await api.syncRemoteOpenAIAccounts();
@@ -696,41 +678,32 @@ function DesktopWorkbenchApp({ api, initialView }: DesktopWorkbenchAppProps): JS
         connSig,
         syncedAt: res.synced_at,
         accounts: res.accounts,
+        groups: res.groups,
         error: "",
         stale: false,
       });
       if (getConnectionSignature(draftConfigRef.current) === connSig) {
         setSub2apiAccounts(res.accounts);
       }
-      const comp = computeRemoteAccountSync(accountsRef.current, res.accounts);
-      const extra =
-        comp.summary.needsLoginCount > 0
-          ? `（待登入/异常 ${comp.summary.needsLoginCount} 个）`
-          : "";
-      showToast(`已同步中转站 ${res.accounts.length} 个 OpenAI OAuth 账号${extra}`, "ok");
+      if (trigger === "manual") {
+        showToast(`已同步中转站 ${res.accounts.length} 个 OpenAI OAuth 账号`, "ok");
+      }
     } catch (err) {
       if (remoteSyncRequestIdRef.current !== reqId) return;
       const msg = getErrorMessage(err);
-      if (prev.status === "ready" && prev.connSig === connSig) {
-        updateRemoteSync({
-          ...prev,
-          status: "ready",
-          error: msg,
-        });
-      } else {
-        updateRemoteSync({
-          status: "error",
-          baseUrl: normalizeBaseUrl(currentSaved.base_url),
-          connSig,
-          syncedAt: null,
-          accounts: [],
-          error: msg,
-          stale: false,
-        });
-      }
-      showToast(msg, "err");
+      updateRemoteSync({ ...prev, status: prev.syncedAt ? "ready" : "error", error: msg });
+      if (trigger === "manual") showToast(msg, "err");
     }
   }, [api, showToast, storageBlocked, updateRemoteSync]);
+
+  const canSync = Boolean(savedConfig?.base_url.trim() && savedConfig.has_api_key && !storageBlocked);
+  useEffect(() => {
+    if (activeView !== "workbench" || !autoSyncEnabled || !canSync) return;
+    const sync = () => void handleSyncRemoteAccounts("auto");
+    sync();
+    const timer = setInterval(sync, REMOTE_SYNC_INTERVAL_MS);
+    return () => clearInterval(timer);
+  }, [activeView, autoSyncEnabled, canSync, savedConnSig, handleSyncRemoteAccounts]);
 
   const handleTestConnection = useCallback(
     async (resources?: Sub2APIResource[]) => {
@@ -797,6 +770,7 @@ function DesktopWorkbenchApp({ api, initialView }: DesktopWorkbenchAppProps): JS
               connSig: signature,
               syncedAt: formatLocalNow(),
               accounts: syncedOpenAIItems,
+              groups: merged.groups?.ok ? merged.groups.items : undefined,
               error: "",
               stale: false,
             });
@@ -1269,7 +1243,6 @@ function DesktopWorkbenchApp({ api, initialView }: DesktopWorkbenchAppProps): JS
               storageBlocked={storageBlocked}
               elapsedSeconds={elapsedSeconds}
               searchQuery={searchQuery}
-              statusFilter={statusFilter}
               remoteSync={remoteSync}
               remoteSyncComputation={remoteSyncComputation}
               remoteFilter={remoteFilter}
@@ -1279,9 +1252,10 @@ function DesktopWorkbenchApp({ api, initialView }: DesktopWorkbenchAppProps): JS
               jobMsg={jobMsg}
               busyControl={busyControl}
               onSearchChange={setSearchQuery}
-              onStatusFilterChange={setStatusFilter}
               onRemoteFilterChange={setRemoteFilter}
-              onSyncRemoteAccounts={() => void handleSyncRemoteAccounts()}
+              autoSyncEnabled={canSync && autoSyncEnabled}
+              onToggleAutoSync={canSync ? () => setAutoSyncEnabled((enabled) => !enabled) : undefined}
+              onSyncRemoteAccounts={() => void handleSyncRemoteAccounts("manual")}
               onSelectNeedsLogin={handleSelectNeedsLogin}
               onOpenRemoteOnlyDialog={() => setRemoteOnlyDialogOpen(true)}
               onOpenSettings={() => setActiveView("settings")}

@@ -149,14 +149,14 @@ it("syncs complete remote OpenAI OAuth account status using saved config without
     created_at: "2026-12-01T08:00:00Z", updated_at: "2026-12-08T15:40:00Z",
     rate_limited_at: "2026-12-08T15:30:00Z", rate_limit_reset_at: "2026-12-08T16:30:00Z",
     overload_until: "2026-12-08T15:55:00Z", temp_unschedulable_until: "2026-12-08T16:00:00Z",
-    temp_unschedulable_reason: "upstream overload", proxy_id: 31, group_ids: [2, 5], concurrency: 0, priority: 0,
-    credentials_status: { access_token: true, refresh_token: false },
-    extra: { email, plan_type: "plus", usage: { remaining: 0 } },
+    temp_unschedulable_reason: "upstream overload", proxy_id: 31, group_ids: [2, 5], concurrency: 3, priority: 0,
+    current_concurrency: 2, credentials_status: { access_token: true, refresh_token: false },
+    extra: { email, plan_type: "plus", codex_5h_used_percent: 34, codex_7d_used_percent: 70 },
     credentials: { email, access_token: "remote-token", expires_at: "2026-12-08T16:00:00Z" },
   }];
   const listOpenAIAccounts = vi.fn(async () => accounts);
   const close = vi.fn(async () => {});
-  const listGroups = vi.fn(async () => []);
+  const listGroups = vi.fn(async () => [{ id: 2, name: "生产", platform: "openai" }]);
   const listProxies = vi.fn(async () => []);
   const clientFactory = vi.fn((_saved: typeof config) => ({ listGroups, listProxies, listOpenAIAccounts, close }));
   const { handlers, store, runner, dataPath } = await setup({ clientFactory });
@@ -171,13 +171,13 @@ it("syncs complete remote OpenAI OAuth account status using saved config without
   const accountChange = vi.spyOn(runner, "accountChange");
 
   expect(await handlers[channel.SUB2API_SYNC_OPENAI_ACCOUNTS]()).toEqual(ok({
-    base_url: config.base_url, synced_at: "2026-12-08 23:52:04", accounts,
+    base_url: config.base_url, synced_at: "2026-12-08 23:52:04", accounts, groups: [{ id: 2, name: "生产" }],
   }));
   expect(requireWritable).toHaveBeenCalledOnce();
   expect(clientFactory).toHaveBeenCalledExactlyOnceWith(config);
   expect(listOpenAIAccounts).toHaveBeenCalledExactlyOnceWith("", 200, expect.any(AbortSignal));
   expect(close).toHaveBeenCalledExactlyOnceWith();
-  expect(listGroups).not.toHaveBeenCalled();
+  expect(listGroups).toHaveBeenCalledOnce();
   expect(listProxies).not.toHaveBeenCalled();
   expect(updateConfig).not.toHaveBeenCalled();
   expect(recordRunResult).not.toHaveBeenCalled();
@@ -185,6 +185,19 @@ it("syncs complete remote OpenAI OAuth account status using saved config without
   expect(store.getConfig()).toEqual(config);
   expect(store.listAccounts()).toEqual(localAccounts);
   expect(await fs.readFile(dataPath, "utf8")).toBe(savedFile);
+});
+
+it("keeps group IDs and account status if the operator cannot read group names", async () => {
+  const accounts = [{ id: 73, status: "active", group_ids: [6], current_concurrency: 0 }];
+  const { handlers, store } = await setup({
+    clientFactory: () => ({
+      listOpenAIAccounts: async () => accounts,
+      listGroups: async () => { throw new Sub2APIError("forbidden", 403); },
+      listProxies: async () => [],
+    }),
+  });
+  await store.updateConfig(config);
+  expect(unwrap(await handlers[channel.SUB2API_SYNC_OPENAI_ACCOUNTS]()).accounts).toEqual(accounts);
 });
 
 it.each([{ base_url: "" }, { base_url: "   " }, { api_key: "" }, { api_key: "   " }])

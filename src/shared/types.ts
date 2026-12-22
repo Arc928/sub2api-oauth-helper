@@ -372,9 +372,14 @@ export interface RemoteOpenAIAccount {
   overload_until?: string | null;
   temp_unschedulable_until?: string | null;
   temp_unschedulable_reason?: string;
+  session_window_start?: string | null;
+  session_window_end?: string | null;
+  session_window_status?: string;
   proxy_id?: number | null;
   group_ids?: number[];
+  groups?: RemoteGroup[];
   concurrency?: number;
+  current_concurrency?: number;
   priority?: number;
   credentials_status?: Record<string, boolean> | null;
   extra?: Record<string, unknown> | null;
@@ -386,6 +391,7 @@ export interface SyncOpenAIAccountsResponse {
   base_url: string;
   synced_at: string;
   accounts: RemoteOpenAIAccount[];
+  groups?: RemoteGroup[];
 }
 
 export interface ResourceTestSuccess<T> {

@@ -155,10 +155,23 @@ export function createServiceHandlers(deps: ServiceDependencies) {
         throw error;
       }
       const items = await raceWithAbort(client.listOpenAIAccounts("", 200, deadline.signal), deadline.signal);
+      // The lite catalog only carries group IDs. A slow or forbidden name lookup
+      // must not discard the account snapshot or stall the next refresh.
+      let groups: SyncOpenAIAccountsResponse["groups"];
+      if (items.some((item) => item.group_ids?.length)) {
+        const signal = AbortSignal.any([deadline.signal, AbortSignal.timeout(2500)]);
+        try {
+          const list = await raceWithAbort(client.listGroups(signal), signal);
+          groups = list.map(({ id, name }) => ({ id, name }));
+        } catch (error) {
+          if (!signal.aborted && !(error instanceof Sub2APIError)) throw error;
+        }
+      }
       return {
         base_url: saved.base_url,
         synced_at: localTimestamp(now()).slice(0, 19).replace("T", " "),
         accounts: items,
+        groups,
       };
     } catch (error) {
       if (deadline.signal.aborted) throw new Sub2APIError("同步中转站账号超时，请重试。", 504);

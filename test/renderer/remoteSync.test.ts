@@ -303,6 +303,31 @@ describe("remoteSync pure module", () => {
     });
   });
 
+  it("resolves absolute and relative reset times without counting missing observations as zero usage", () => {
+    const observed = NOW_MS - 60_000;
+    const account = {
+      id: 77,
+      extra: {
+        codex_usage_updated_at: new Date(observed).toISOString(),
+        codex_5h_used_percent: "87.5",
+        codex_5h_reset_after_seconds: 120,
+        codex_7d_used_percent: 91,
+        codex_7d_reset_at: NOW_MS / 1000,
+      },
+    };
+    const health = classifyRemoteAccount(account, NOW_MS);
+    expect(health.usageWindows).toMatchObject([
+      { label: "5h", percent: 87.5 },
+      { label: "7d", percent: 0 },
+    ]);
+    const next = classifyRemoteAccount(account, observed + 120_000);
+    expect(next.usageWindows[0].percent).toBe(0);
+    expect(next.usageWindows[0].resetAt).toBe(health.usageWindows[0].resetAt);
+    expect(classifyRemoteAccount({
+      id: 78, extra: { codex_5h_used_percent: null, codex_7d_used_percent: " " },
+    }).usageWindows).toEqual([]);
+  });
+
   describe("computeRemoteAccountSync matching & summary", () => {
     it("resolves target_id, target_missing, email_mismatch, email, ambiguous, last_id fallback, not_found, duplicate local emails, and remoteOnly severity sort", () => {
       const localAccounts = [

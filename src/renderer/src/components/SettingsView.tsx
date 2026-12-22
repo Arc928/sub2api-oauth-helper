@@ -288,7 +288,7 @@ export function SettingsView({
         <section className="panel-card" aria-label="自动化与浏览器行为">
           <div className="panel-card-head">
             <h2 className="panel-card-title">自动化与浏览器行为</h2>
-            <span className="hint-text">无后台自动扫描 · 按需切到前台</span>
+            <span className="hint-text">工作台每 5 秒同步远端账号，可随时暂停</span>
           </div>
           <div className="panel-card-body">
             <div className="switches-grid" data-testid="switches-grid">
