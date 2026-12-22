@@ -13,20 +13,13 @@ import {
 import type {
   AuthMode,
   RemoteGroup,
-  RemoteOpenAIAccount,
   RemoteProxy,
-  ResourceTestResult,
+  TestConnectionResponse,
   Sub2APIConfig,
   Sub2APIResource,
 } from "@shared/types";
 import { parseOptionalPositiveInt } from "@renderer/lib/config";
 import { RESOURCE_LABELS } from "@renderer/lib/format";
-
-export type ConnectionResultsMap = Partial<{
-  groups: ResourceTestResult<RemoteGroup>;
-  proxies: ResourceTestResult<RemoteProxy>;
-  openai_accounts: ResourceTestResult<RemoteOpenAIAccount>;
-}>;
 
 export interface SettingsViewProps {
   draftConfig: Sub2APIConfig;
@@ -37,7 +30,7 @@ export interface SettingsViewProps {
   storageBlocked: boolean;
   groups: RemoteGroup[];
   proxies: RemoteProxy[];
-  connectionResults: ConnectionResultsMap;
+  connectionResults: TestConnectionResponse["resources"];
   savingConfig: boolean;
   testingConnection: boolean;
   configMsg: { text: string; isError: boolean } | null;

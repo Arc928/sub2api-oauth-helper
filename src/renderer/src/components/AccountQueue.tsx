@@ -24,12 +24,8 @@ import {
   getModeBadgeInfo,
   getStatusPillInfo,
 } from "@renderer/lib/format";
-import type {
-  RemoteStatusFilter,
-  RemoteSyncComputation,
-  RemoteSyncSessionState,
-  RemoteSyncSummary,
-} from "@renderer/lib/remoteSync";
+import type { RemoteSyncSummary } from "@shared/remoteSync";
+import type { RemoteStatusFilter, RemoteSyncSessionState } from "@renderer/lib/remoteSync";
 import { RemoteAccountMetrics } from "./RemoteAccountMetrics";
 
 const REMOTE_FILTER_DEFS: Array<{
@@ -54,7 +50,6 @@ export interface AccountQueueProps {
   elapsedSeconds: number;
   searchQuery: string;
   remoteSync: RemoteSyncSessionState;
-  remoteSyncComputation: RemoteSyncComputation | null;
   remoteFilter: RemoteStatusFilter;
   selectedIds: ReadonlySet<string>;
   reconcileMessages: ReadonlyMap<string, string>;
@@ -87,7 +82,6 @@ export function AccountQueue({
   elapsedSeconds,
   searchQuery,
   remoteSync,
-  remoteSyncComputation,
   remoteFilter,
   selectedIds,
   reconcileMessages,
@@ -113,6 +107,7 @@ export function AccountQueue({
   onOpenResolve,
 }: AccountQueueProps): JSX.Element {
   const selectAllRef = useRef<HTMLInputElement | null>(null);
+  const remoteSyncComputation = remoteSync.computation;
 
   const visibleAccounts = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();

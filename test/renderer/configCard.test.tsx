@@ -1,5 +1,3 @@
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
@@ -8,15 +6,7 @@ import { parseGroupIdsRaw } from "@renderer/lib/config";
 import { createMockApi, makeConfig } from "./helpers/mockApi";
 
 describe("SettingsView (Connection & Policy) contracts", () => {
-  it("renders balanced 2x2 switches grid with headless_login defaulting to true, emits in updateConfig, and tracks unsaved changes", async () => {
-    const css = readFileSync(
-      resolve(process.cwd(), "src/renderer/src/styles/app.css"),
-      "utf8",
-    );
-    expect(css).toMatch(
-      /\.switches-grid\s*\{[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/,
-    );
-
+  it("defaults hidden login on for legacy configs and tracks changes until saved", async () => {
     const user = userEvent.setup();
     const legacyCfg = makeConfig();
     // Simulate legacy config missing headless_login field
@@ -25,9 +15,7 @@ describe("SettingsView (Connection & Policy) contracts", () => {
 
     render(<App api={api} initialView="settings" />);
 
-    const switchesGrid = await screen.findByTestId("switches-grid");
-    expect(switchesGrid.querySelectorAll(".switch-card")).toHaveLength(4);
-
+    await screen.findByDisplayValue(legacyCfg.base_url);
     const headlessToggle = screen.getByTestId("cfg-headless-login");
     expect(headlessToggle).toBeChecked();
     expect(screen.queryByTestId("nav-settings-unsaved-dot")).not.toBeInTheDocument();
@@ -50,7 +38,7 @@ describe("SettingsView (Connection & Policy) contracts", () => {
     expect(screen.getByTestId("cfg-msg")).toHaveTextContent("配置已保存");
   });
 
-  it("displays per-resource connection test results below controls with individual retry buttons and syncs group chips", async () => {
+  it("retries only the failed resource and makes loaded groups selectable", async () => {
     const user = userEvent.setup();
     const { api } = createMockApi();
     api.testSub2APIConnection
@@ -93,12 +81,6 @@ describe("SettingsView (Connection & Policy) contracts", () => {
     await user.click(await screen.findByRole("button", { name: /测试连接并加载分组/ }));
 
     const resultsEl = await screen.findByTestId("connection-results");
-    const actionsRow = screen.getByTestId("config-actions-row");
-    // Connection results follow controls in DOM order
-    expect(
-      actionsRow.compareDocumentPosition(resultsEl) & Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBeTruthy();
-
     expect(screen.getByTestId("conn-status-pill")).toHaveTextContent("部分异常");
     expect(resultsEl).toHaveTextContent("分组");
     expect(resultsEl).toHaveTextContent("2 项 · 已完整加载");

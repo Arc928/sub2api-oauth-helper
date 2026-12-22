@@ -7,6 +7,7 @@ import {
   type JobSnapshot,
   type JobStatus,
   type SerializedAccount,
+  type SyncOpenAIAccountsResponse,
 } from "@shared/types";
 
 export function makeConfig(overrides: Partial<ConfigResponse> = {}): ConfigResponse {
@@ -102,6 +103,25 @@ export function makeState(overrides: Partial<AppStateResponse> = {}): AppStateRe
   };
 }
 
+export function makeSyncSnapshot(
+  overrides: Partial<Omit<SyncOpenAIAccountsResponse, "report">> & Partial<Pick<SyncOpenAIAccountsResponse["report"], "matches" | "remoteOnly">> = {},
+): SyncOpenAIAccountsResponse {
+  const { matches = [], remoteOnly = [], ...snapshot } = overrides;
+  const summary = {
+    remoteTotal: snapshot.accounts?.length ?? 0, localTotal: matches.length, remoteOnlyCount: remoteOnly.length,
+    healthyCount: 0, errorCount: 0, pausedCount: 0, limitedCount: 0, missingCount: 0,
+    conflictCount: 0, needsLoginCount: 0,
+  };
+  for (const match of matches) {
+    summary[`${match.category}Count`]++;
+    if (match.needsLogin) summary.needsLoginCount++;
+  }
+  return {
+    base_url: "https://sub2api.example.com", synced_at: "2026-12-10 20:00:00", accounts: [],
+    ...snapshot, report: { matches, remoteOnly, summary },
+  };
+}
+
 export interface MockApiBundle {
   api: { [K in keyof OAuthHelperApi]: Mock<OAuthHelperApi[K]> };
   emitJobSnapshot: (snapshot: JobSnapshot) => void;
@@ -177,11 +197,8 @@ export function createMockApi(initialState?: Partial<AppStateResponse>): MockApi
       proxies: [],
       openai_accounts: [],
     })),
-    syncRemoteOpenAIAccounts: vi.fn(async () => ({
-      base_url: state.config.base_url,
-      synced_at: "2026-12-10 20:00:00",
-      accounts: [],
-    })),
+    syncRemoteOpenAIAccounts: vi.fn(async () => makeSyncSnapshot({ base_url: state.config.base_url })),
+    getCachedRemoteSync: vi.fn(async () => null),
     createAccount: vi.fn(async (payload) => ({
       account: makeAccount({
         id: "new-1",

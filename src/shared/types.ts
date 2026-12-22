@@ -5,6 +5,8 @@
  * remain 100% compatible with the legacy Python implementation (app/models.py).
  */
 
+import type { RemoteAccountView, RemoteSyncReport } from "./remoteSync";
+
 export type AuthMode = "api_key" | "bearer";
 export type AccountMode = "smart" | "reauth" | "create";
 export type ExportScope = "all" | "config";
@@ -169,6 +171,8 @@ export interface AccountEntry {
   last_run_at: string | null;
   run_result: RunResult | null;
 }
+
+export type AccountIdentity = Readonly<Pick<AccountEntry, "id" | "email" | "target_account_id" | "last_sub2api_account_id">>;
 
 export interface SerializedAccount extends AccountEntry {
   has_totp: boolean;
@@ -353,15 +357,9 @@ export interface RemoteProxy {
   [key: string]: unknown;
 }
 
-export interface RemoteOpenAIAccount {
-  id: number;
-  name?: string;
-  email?: string;
+export interface RemoteOpenAIAccount extends RemoteAccountView {
   platform?: string;
   type?: string;
-  status?: string;
-  error_message?: string;
-  schedulable?: boolean;
   expires_at?: number | null;
   auto_pause_on_expired?: boolean;
   last_used_at?: string | null;
@@ -378,9 +376,6 @@ export interface RemoteOpenAIAccount {
   proxy_id?: number | null;
   group_ids?: number[];
   groups?: RemoteGroup[];
-  concurrency?: number;
-  current_concurrency?: number;
-  priority?: number;
   credentials_status?: Record<string, boolean> | null;
   extra?: Record<string, unknown> | null;
   credentials?: Record<string, unknown> | null;
@@ -390,8 +385,8 @@ export interface RemoteOpenAIAccount {
 export interface SyncOpenAIAccountsResponse {
   base_url: string;
   synced_at: string;
-  accounts: RemoteOpenAIAccount[];
-  groups?: RemoteGroup[];
+  accounts: RemoteAccountView[];
+  report: RemoteSyncReport;
 }
 
 export interface ResourceTestSuccess<T> {
@@ -422,11 +417,11 @@ export interface TestConnectionResponse {
   resources: Partial<{
     groups: ResourceTestResult<RemoteGroup>;
     proxies: ResourceTestResult<RemoteProxy>;
-    openai_accounts: ResourceTestResult<RemoteOpenAIAccount>;
+    openai_accounts: ResourceTestResult<RemoteAccountView>;
   }>;
   groups?: RemoteGroup[];
   proxies?: RemoteProxy[];
-  openai_accounts?: RemoteOpenAIAccount[];
+  openai_accounts?: RemoteAccountView[];
 }
 
 export interface ExportStorageRequest {

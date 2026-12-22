@@ -10,7 +10,6 @@ import type {
 import { getAccountOutcome } from "@renderer/lib/format";
 import type {
   RemoteStatusFilter,
-  RemoteSyncComputation,
   RemoteSyncSessionState,
 } from "@renderer/lib/remoteSync";
 import { AccountQueue } from "./AccountQueue";
@@ -25,7 +24,6 @@ export interface WorkbenchViewProps {
   elapsedSeconds: number;
   searchQuery: string;
   remoteSync: RemoteSyncSessionState;
-  remoteSyncComputation: RemoteSyncComputation | null;
   remoteFilter: RemoteStatusFilter;
   selectedIds: ReadonlySet<string>;
   reconcileMessages: ReadonlyMap<string, string>;
@@ -150,7 +148,6 @@ export function WorkbenchView(props: WorkbenchViewProps): JSX.Element {
           elapsedSeconds={props.elapsedSeconds}
           searchQuery={props.searchQuery}
           remoteSync={props.remoteSync}
-          remoteSyncComputation={props.remoteSyncComputation}
           remoteFilter={props.remoteFilter}
           selectedIds={props.selectedIds}
           reconcileMessages={props.reconcileMessages}

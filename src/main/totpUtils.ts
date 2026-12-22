@@ -1,4 +1,5 @@
 import { createHmac } from "node:crypto";
+import { emailKey } from "../shared/accountIdentity";
 import type { BatchPreviewResponse, TotpInfo } from "../shared/types";
 import { ValueError } from "./errors";
 
@@ -86,10 +87,6 @@ interface ParsedAccount {
 
 interface BatchPreview extends Omit<BatchPreviewResponse, "valid"> {
   valid: (ParsedAccount & { line: number })[];
-}
-
-export function emailKey(email: string): string {
-  return email.toLowerCase().replace(/ß/g, "ss").replace(/ς/g, "σ");
 }
 
 export function previewBatchAccounts(text: string, existingEmails?: Iterable<string>): BatchPreview {

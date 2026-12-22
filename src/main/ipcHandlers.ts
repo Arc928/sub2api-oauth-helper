@@ -3,8 +3,11 @@ import { basename, dirname } from "node:path";
 import type { IpcMain, IpcMainInvokeEvent, OpenDialogOptions, SaveDialogOptions } from "electron";
 import { IPC_CHANNELS, type IpcChannel } from "../shared/ipc";
 import type {
-  IpcErrorPayload, IpcResult, Sub2APIConfig, Sub2APIResource, SyncOpenAIAccountsResponse, TestConnectionResponse,
+  IpcErrorPayload, IpcResult, RemoteGroup, RemoteOpenAIAccount, Sub2APIConfig, Sub2APIResource,
+  SyncOpenAIAccountsResponse, TestConnectionResponse,
 } from "../shared/types";
+import { getConnectionSignature } from "../shared/connection";
+import { RemoteCatalog } from "./remoteSync";
 import { raceWithAbort } from "./abortUtils";
 import { ConflictError, MissingEntryError, ValueError } from "./errors";
 import type { OAuthJobManager } from "./oauthRunner";
@@ -88,6 +91,38 @@ export function createServiceHandlers(deps: ServiceDependencies) {
     return store.run(() => store.exportState(scope, include_secrets));
   };
 
+  // A draft connection test must never replace the workbench's saved relay.
+  type Snapshot = { key: string; syncedAt: string; catalog: RemoteCatalog };
+  let active: Snapshot | undefined;
+  let tested: Snapshot | undefined;
+  let testedGroups: { key: string; groups: RemoteGroup[] } | undefined;
+  let generation = 0;
+
+  function snapshot(config: Sub2APIConfig, items: RemoteOpenAIAccount[], groups?: RemoteGroup[]): Snapshot {
+    const time = now();
+    return {
+      key: getConnectionSignature(config),
+      syncedAt: localTimestamp(time).slice(0, 19).replace("T", " "),
+      catalog: new RemoteCatalog(items, time.getTime(), groups),
+    };
+  }
+
+  function report(baseUrl: string, source: Snapshot): SyncOpenAIAccountsResponse {
+    return {
+      base_url: baseUrl,
+      synced_at: source.syncedAt,
+      accounts: source.catalog.accounts,
+      report: source.catalog.report(store.accountIdentities),
+    };
+  }
+
+  function resetCatalogs() {
+    generation++;
+    active = undefined;
+    tested = undefined;
+    testedGroups = undefined;
+  }
+
   async function testConnection(payload: unknown): Promise<TestConnectionResponse> {
     const { resources, ...override } = validate(schemas.testConnectionSchema, payload === undefined ? {} : payload);
     const saved = await store.run(() => store.getConfig());
@@ -98,6 +133,9 @@ export function createServiceHandlers(deps: ServiceDependencies) {
     const deadline = new AbortController();
     const timer = setTimeout(() => deadline.abort(), deps.connectionTimeoutMs ?? 20_000);
     const result: TestConnectionResponse = { ok: true, resources: {} };
+    const key = getConnectionSignature(config);
+    const epoch = generation;
+    let remote: RemoteOpenAIAccount[] | undefined;
     async function fetch(resource: Sub2APIResource) {
       let client: ConnectionClient | undefined;
       try {
@@ -112,9 +150,7 @@ export function createServiceHandlers(deps: ServiceDependencies) {
           result.proxies = items;
           result.resources.proxies = { ok: true, complete: true, count: items.length, items };
         } else {
-          const items = await raceWithAbort(client.listOpenAIAccounts("", 200, signal), signal);
-          result.openai_accounts = items;
-          result.resources.openai_accounts = { ok: true, complete: true, count: items.length, items };
+          remote = await raceWithAbort(client.listOpenAIAccounts("", 200, signal), signal);
         }
       } catch (error) {
         result.ok = false;
@@ -130,6 +166,21 @@ export function createServiceHandlers(deps: ServiceDependencies) {
     }
     try {
       await Promise.all(resources.map(fetch));
+      const groups = result.groups ?? (testedGroups?.key === key ? testedGroups.groups : undefined);
+      const next = remote && snapshot(config, remote, groups);
+      if (next) {
+        const items = next.catalog.accounts;
+        result.openai_accounts = items;
+        result.resources.openai_accounts = { ok: true, complete: true, count: items.length, items };
+      }
+      if (generation === epoch) {
+        testedGroups = groups && { key, groups };
+        if (tested?.key !== key || resources.includes("openai_accounts")) tested = next;
+        if (next && key === getConnectionSignature(store.getConfig())) {
+          active = next;
+          generation++;
+        }
+      }
       return result;
     } finally {
       clearTimeout(timer);
@@ -146,6 +197,7 @@ export function createServiceHandlers(deps: ServiceDependencies) {
     }
     const deadline = new AbortController();
     const timer = setTimeout(() => deadline.abort(), deps.syncTimeoutMs ?? deps.connectionTimeoutMs ?? 30_000);
+    const epoch = generation;
     let client: ConnectionClient | undefined;
     try {
       try {
@@ -157,7 +209,7 @@ export function createServiceHandlers(deps: ServiceDependencies) {
       const items = await raceWithAbort(client.listOpenAIAccounts("", 200, deadline.signal), deadline.signal);
       // The lite catalog only carries group IDs. A slow or forbidden name lookup
       // must not discard the account snapshot or stall the next refresh.
-      let groups: SyncOpenAIAccountsResponse["groups"];
+      let groups: RemoteGroup[] | undefined;
       if (items.some((item) => item.group_ids?.length)) {
         const signal = AbortSignal.any([deadline.signal, AbortSignal.timeout(2500)]);
         try {
@@ -167,12 +219,9 @@ export function createServiceHandlers(deps: ServiceDependencies) {
           if (!signal.aborted && !(error instanceof Sub2APIError)) throw error;
         }
       }
-      return {
-        base_url: saved.base_url,
-        synced_at: localTimestamp(now()).slice(0, 19).replace("T", " "),
-        accounts: items,
-        groups,
-      };
+      const next = snapshot(saved, items, groups);
+      if (generation === epoch && next.key === getConnectionSignature(store.getConfig())) active = next;
+      return report(saved.base_url, next);
     } catch (error) {
       if (deadline.signal.aborted) throw new Sub2APIError("同步中转站账号超时，请重试。", 504);
       if (error instanceof Sub2APIError || error instanceof ValueError) throw error;
@@ -191,7 +240,9 @@ export function createServiceHandlers(deps: ServiceDependencies) {
     }))),
     [IPC_CHANNELS.STORAGE_RECOVER]: wrap(async (payload) => {
       const { action } = validate(schemas.recoverSchema, payload);
-      return { ok: true as const, ...await runner.recoverStorage(action) };
+      const recovery = await runner.recoverStorage(action);
+      resetCatalogs();
+      return { ok: true as const, ...recovery };
     }),
     [IPC_CHANNELS.STORAGE_EXPORT_DATA]: wrap(exportData),
     [IPC_CHANNELS.STORAGE_EXPORT_DIALOG]: wrap(async (payload) => {
@@ -236,18 +287,31 @@ export function createServiceHandlers(deps: ServiceDependencies) {
       }
       return { canceled: false, file_name: basename(path), file_path: path, content };
     }),
-    [IPC_CHANNELS.STORAGE_IMPORT]: wrap((payload) => {
+    [IPC_CHANNELS.STORAGE_IMPORT]: wrap(async (payload) => {
       const request = validate(schemas.importStorageSchema, payload);
-      return runner.accountChange("", () => store.importState(
+      const result = await runner.accountChange("", () => store.importState(
         request.backup, request.strategy, request.preview, request.restore_config,
         new Set(Object.keys(runner.getStatus().pending_saves)), request.import_accounts, request.keep_existing_api_key_if_empty,
       ));
+      if (!result.preview && result.config_summary.connection_changed) resetCatalogs();
+      return result;
     }),
-    [IPC_CHANNELS.CONFIG_UPDATE]: wrap(async (payload) => ({
-      config: configResponse(await store.updateConfig(validate(schemas.configSchema, payload))),
-    })),
+    [IPC_CHANNELS.CONFIG_UPDATE]: wrap(async (payload) => {
+      const previous = getConnectionSignature(store.getConfig());
+      const config = await store.updateConfig(validate(schemas.configSchema, payload));
+      const key = getConnectionSignature(config);
+      if (previous !== key) {
+        generation++;
+        active = tested?.key === key ? tested : undefined;
+      }
+      return { config: configResponse(config) };
+    }),
     [IPC_CHANNELS.SUB2API_TEST]: wrap(testConnection),
     [IPC_CHANNELS.SUB2API_SYNC_OPENAI_ACCOUNTS]: wrap(syncOpenAIAccounts),
+    [IPC_CHANNELS.SUB2API_CACHED_SYNC]: wrap(() => store.run(() => {
+      const saved = store.getConfig();
+      return active && active.key === getConnectionSignature(saved) ? report(saved.base_url, active) : null;
+    })),
     [IPC_CHANNELS.ACCOUNTS_CREATE]: wrap(async (payload) => ({
       account: serialize(await store.addAccount(validate(schemas.accountCreateSchema, payload))),
     })),

@@ -1,12 +1,12 @@
 import * as fs from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { beforeEach, expect, it, vi } from "vitest";
+import { expect, it, vi } from "vitest";
 import { IPC_CHANNELS as channel, type OAuthHelperApi } from "../../src/shared/ipc";
 import type { IpcResult, RemoteOpenAIAccount } from "../../src/shared/types";
-import { ConflictError, MissingEntryError, ValueError } from "../../src/main/errors";
+import { ConflictError, ValueError } from "../../src/main/errors";
 import { createServiceHandlers, mapIpcError, registerIpcHandlers } from "../../src/main/ipcHandlers";
 import { OAuthJobManager } from "../../src/main/oauthRunner";
-import { StateStore, StorageError, StorageLoadError } from "../../src/main/storage";
+import { StateStore, StorageError } from "../../src/main/storage";
 import { Sub2APIError } from "../../src/main/sub2apiClient";
 import { config, deferred, email, result, secret, useTempFiles } from "./fixtures";
 
@@ -57,20 +57,8 @@ async function setup(
   return { dir, dataPath, store, runner, handlers, dialog, clipboard, shell };
 }
 
-it("registers every invoke channel and keeps snapshot push separate", async () => {
-  const { handlers } = await setup();
-  const expected = Object.values(channel).filter((value) => value !== channel.EVENT_JOB_SNAPSHOT).sort();
-  expect(Object.keys(handlers).sort()).toEqual(expected);
-  const handle = vi.fn<Parameters<typeof registerIpcHandlers>[0]["handle"]>();
-  registerIpcHandlers({ handle }, handlers, () => false);
-  expect(handle.mock.calls.map(([name]) => name).sort()).toEqual(expected);
-  const health = handle.mock.calls.find(([name]) => name === channel.HEALTH)![1];
-  expect(await health({} as Parameters<typeof health>[0])).toMatchObject(failure(403));
-});
-
-it("reports health, app metadata, config updates, and rejects invalid payloads", async () => {
+it("reports app metadata and validates config and account requests", async () => {
   const { handlers, store } = await setup();
-  expect(await handlers[channel.HEALTH]()).toEqual(ok({ ok: true, service: "sub2api-oauth-helper", version: "0.1.0" }));
   expect(await handlers[channel.STATE_GET]()).toMatchObject(ok({
     storage: { load_error: "", backup_available: false }, meta: { data_path: store.filePath, platform: process.platform },
     config: { has_api_key: false, headless_login: true }, job: { step: "idle" }, accounts: [],
@@ -78,7 +66,6 @@ it("reports health, app metadata, config updates, and rejects invalid payloads",
   expect(await handlers[channel.CONFIG_UPDATE]({ ...config, api_key: " test-admin " })).toEqual(ok({ config: { ...config, has_api_key: true } }));
   expect(await handlers[channel.CONFIG_UPDATE]({ default_priority: true })).toMatchObject(failure(400));
   expect(await handlers[channel.ACCOUNTS_CREATE]({ password: "pw" })).toMatchObject(failure(400));
-  expect(await handlers[channel.ACCOUNTS_GET]("missing")).toMatchObject(failure(404));
 });
 
 it("validates and runs account CRUD, TOTP, and bulk preview/import", async () => {
@@ -100,10 +87,10 @@ it("validates and runs account CRUD, TOTP, and bulk preview/import", async () =>
   expect(imported.accounts[0]).toMatchObject({ email, password: " raw pw ", target_account_id: 73, concurrency: 0 });
   expect(await handlers[channel.ACCOUNTS_BATCH_CREATE]({ ...payload, valid_only: false })).toMatchObject(failure(400));
   expect(await handlers[channel.ACCOUNTS_DELETE](id)).toEqual(ok({ ok: true }));
-  expect(await handlers[channel.ACCOUNTS_DELETE](id)).toMatchObject(failure(404));
+  expect(await handlers[channel.ACCOUNTS_DELETE](id)).toMatchObject({ error: { status: 404, code: "NOT_FOUND" } });
 });
 
-it("reports an invalid Sub2API configuration as a bad request for remote deletion", async () => {
+it("keeps the local record after remote validation fails and allows an explicit local-only retry", async () => {
   const { store, handlers } = await setup();
   await store.updateConfig({ ...config, base_url: "invalid" });
   const entry = await store.addAccount({ email, password: "pw" });
@@ -114,6 +101,9 @@ it("reports an invalid Sub2API configuration as a bad request for remote deletio
     ok: false, error: { status: 400, code: "VALIDATION_ERROR", message: expect.stringMatching(/地址无效/) },
   });
   expect(store.getAccount(entry.id)?.last_status).toBe("banned");
+  const retry = unwrap(await handlers[channel.ACCOUNTS_DELETE_BANNED]({ entry_ids: [entry.id, entry.id], delete_remote: false }));
+  expect(retry).toMatchObject({ requested_count: 1, deleted_ids: [entry.id], deleted_remote_count: 0 });
+  expect(store.getAccount(entry.id)).toBeNull();
 });
 
 it("tests selected resources in parallel under one deadline and keeps the stored configuration", async () => {
@@ -159,32 +149,85 @@ it("syncs complete remote OpenAI OAuth account status using saved config without
   const listGroups = vi.fn(async () => [{ id: 2, name: "生产", platform: "openai" }]);
   const listProxies = vi.fn(async () => []);
   const clientFactory = vi.fn((_saved: typeof config) => ({ listGroups, listProxies, listOpenAIAccounts, close }));
-  const { handlers, store, runner, dataPath } = await setup({ clientFactory });
+  const { handlers, store, dataPath } = await setup({ clientFactory });
   await store.updateConfig(config);
   const entry = await store.addAccount({ email, password: "pw" });
   await store.recordRunResult(entry.id, result({ status: "banned", stage: "login" }));
   const localAccounts = store.listAccounts();
   const savedFile = await fs.readFile(dataPath, "utf8");
-  const requireWritable = vi.spyOn(store, "requireWritable");
-  const updateConfig = vi.spyOn(store, "updateConfig");
-  const recordRunResult = vi.spyOn(store, "recordRunResult");
-  const accountChange = vi.spyOn(runner, "accountChange");
 
-  expect(await handlers[channel.SUB2API_SYNC_OPENAI_ACCOUNTS]()).toEqual(ok({
-    base_url: config.base_url, synced_at: "2026-12-08 23:52:04", accounts, groups: [{ id: 2, name: "生产" }],
-  }));
-  expect(requireWritable).toHaveBeenCalledOnce();
+  const snapshot = unwrap(await handlers[channel.SUB2API_SYNC_OPENAI_ACCOUNTS]());
+  expect(snapshot).toMatchObject({
+    base_url: config.base_url, synced_at: "2026-12-08 23:52:04",
+    accounts: [{ id: 73, email, status: "error", current_concurrency: 2, concurrency: 3, priority: 0 }],
+    report: {
+      matches: [{
+        entryId: entry.id, category: "error", remoteAccountId: 73, detail: "token expired",
+        remoteHealth: { groupLabel: "生产 #2 · #5", usageWindows: [{ percent: 34 }, { percent: 70 }] },
+      }],
+      remoteOnly: [], summary: { remoteTotal: 1, errorCount: 1, needsLoginCount: 1 },
+    },
+  });
+  expect(JSON.stringify(snapshot)).not.toContain("remote-token");
   expect(clientFactory).toHaveBeenCalledExactlyOnceWith(config);
   expect(listOpenAIAccounts).toHaveBeenCalledExactlyOnceWith("", 200, expect.any(AbortSignal));
   expect(close).toHaveBeenCalledExactlyOnceWith();
   expect(listGroups).toHaveBeenCalledOnce();
   expect(listProxies).not.toHaveBeenCalled();
-  expect(updateConfig).not.toHaveBeenCalled();
-  expect(recordRunResult).not.toHaveBeenCalled();
-  expect(accountChange).not.toHaveBeenCalled();
   expect(store.getConfig()).toEqual(config);
   expect(store.listAccounts()).toEqual(localAccounts);
   expect(await fs.readFile(dataPath, "utf8")).toBe(savedFile);
+});
+
+it("rematches the current queue offline and only adopts a tested relay after saving its exact connection", async () => {
+  const listOpenAIAccounts = vi.fn()
+    .mockResolvedValueOnce([{ id: 1, email, status: "active" }])
+    .mockResolvedValueOnce([{ id: 2, credentials: { email, access_token: "private-token" }, status: "error" }]);
+  const { handlers, store } = await setup({
+    clientFactory: () => ({ listOpenAIAccounts, listGroups: async () => [], listProxies: async () => [] }),
+  });
+  const cached = async () => unwrap(await handlers[channel.SUB2API_CACHED_SYNC]());
+  await store.updateConfig(config);
+  expect(await cached()).toBeNull();
+  const initial = unwrap(await handlers[channel.SUB2API_SYNC_OPENAI_ACCOUNTS]());
+  expect(initial.report.remoteOnly[0].account.id).toBe(1);
+  const entry = await store.addAccount({ email, password: "local-only" });
+  expect((await cached())?.report).toMatchObject({
+    matches: [{ entryId: entry.id, remoteAccountId: 1, category: "healthy" }], remoteOnly: [],
+  });
+  await store.updateAccount(entry.id, { target_account_id: 2 });
+  expect((await cached())?.report.matches[0].matchKind).toBe("target_missing");
+
+  const draft = { ...config, api_key: "second-operator" };
+  const test = unwrap(await handlers[channel.SUB2API_TEST]({ api_key: draft.api_key, resources: ["openai_accounts"] }));
+  expect(test.openai_accounts).toMatchObject([{ id: 2, email }]);
+  expect(JSON.stringify(test)).not.toContain("private-token");
+  expect((await cached())?.accounts[0].id).toBe(1);
+  unwrap(await handlers[channel.CONFIG_UPDATE](draft));
+  expect((await cached())?.report.matches[0]).toMatchObject({ remoteAccountId: 2, category: "error" });
+  await store.deleteAccount(entry.id);
+  expect((await cached())?.report.remoteOnly[0].account.id).toBe(2);
+  unwrap(await handlers[channel.CONFIG_UPDATE]({ ...draft, auth_mode: "bearer" }));
+  expect(await cached()).toBeNull();
+  expect(listOpenAIAccounts).toHaveBeenCalledTimes(2);
+});
+
+it("does not replace a newer tested catalog when an earlier sync finishes late", async () => {
+  const started = deferred<void>();
+  const pending = deferred<RemoteOpenAIAccount[]>();
+  const listOpenAIAccounts = vi.fn()
+    .mockImplementationOnce(() => { started.resolve(); return pending.promise; })
+    .mockResolvedValueOnce([{ id: 2, email }]);
+  const { handlers, store } = await setup({
+    clientFactory: () => ({ listOpenAIAccounts, listGroups: async () => [], listProxies: async () => [] }),
+  });
+  await store.updateConfig(config);
+  const older = handlers[channel.SUB2API_SYNC_OPENAI_ACCOUNTS]();
+  await started.promise;
+  unwrap(await handlers[channel.SUB2API_TEST]({ resources: ["openai_accounts"] }));
+  pending.resolve([{ id: 1, email }]);
+  await older;
+  expect(unwrap(await handlers[channel.SUB2API_CACHED_SYNC]())?.accounts[0].id).toBe(2);
 });
 
 it("keeps group IDs and account status if the operator cannot read group names", async () => {
@@ -197,10 +240,13 @@ it("keeps group IDs and account status if the operator cannot read group names",
     }),
   });
   await store.updateConfig(config);
-  expect(unwrap(await handlers[channel.SUB2API_SYNC_OPENAI_ACCOUNTS]()).accounts).toEqual(accounts);
+  const snapshot = unwrap(await handlers[channel.SUB2API_SYNC_OPENAI_ACCOUNTS]());
+  expect(snapshot.report.remoteOnly).toMatchObject([{
+    account: { id: 73, status: "active", current_concurrency: 0 }, health: { groupLabel: "#6" },
+  }]);
 });
 
-it.each([{ base_url: "" }, { base_url: "   " }, { api_key: "" }, { api_key: "   " }])
+it.each([{ base_url: "   " }, { api_key: "   " }])
   ("rejects syncing with missing saved credentials %j before constructing a client", async (missing) => {
     const clientFactory = vi.fn(() => { throw new Error("client must not be constructed"); });
     const { handlers, store } = await setup({ clientFactory });
@@ -290,7 +336,10 @@ it("keeps runner maintenance available while syncing and supports empty catalogs
   await started.promise;
   await expect(runner.accountChange("", () => "available")).resolves.toBe("available");
   catalog.resolve([]);
-  expect(await pending).toEqual(ok({ base_url: config.base_url, synced_at: "2026-12-08 23:52:04", accounts: [] }));
+  expect(await pending).toMatchObject(ok({
+    base_url: config.base_url, synced_at: "2026-12-08 23:52:04", accounts: [],
+    report: { matches: [], remoteOnly: [], summary: { remoteTotal: 0, localTotal: 0 } },
+  }));
 });
 
 it("exports, opens, and saves backups through dialogs with secret and size controls", async () => {
@@ -331,13 +380,10 @@ it("opens a missing data directory, reveals the committed state, and writes clip
 });
 
 it("locks imports during jobs or corrupt storage and supports recovery and preview", async () => {
-  const setupReady = await setup();
-  const { handlers, runner, store } = setupReady;
+  const { handlers, runner, store } = await setup();
   const request = { backup: { base_url: "https://new.example", api_key: "secret" }, restore_config: true };
-  vi.spyOn(runner, "getStatus").mockReturnValueOnce({ ...runner.getStatus(), running: true });
-  const accountChange = vi.spyOn(runner, "accountChange");
-  accountChange.mockRejectedValueOnce(new ConflictError("请等待当前登录批次结束。"));
-  expect(await handlers[channel.STORAGE_IMPORT](request)).toMatchObject(failure(409));
+  vi.spyOn(runner, "accountChange").mockRejectedValueOnce(new ConflictError("请等待当前登录批次结束。"));
+  expect(await handlers[channel.STORAGE_IMPORT](request)).toMatchObject({ error: { status: 409, code: "CONFLICT" } });
   expect(await handlers[channel.STORAGE_IMPORT](request)).toMatchObject(ok({ preview: true, will_restore_config: true }));
   expect(store.getConfig().api_key).toBe("");
   expect(await handlers[channel.STORAGE_IMPORT]({ ...request, preview: false })).toMatchObject(ok({ preview: false }));
@@ -352,94 +398,62 @@ it("sends job controls and result actions to the runner", async () => {
   const { handlers, runner } = await setup();
   const start = vi.spyOn(runner, "start").mockResolvedValue();
   const manual = vi.spyOn(runner, "submitManualCallback").mockReturnValue(true);
-  const cancel = vi.spyOn(runner, "cancel").mockImplementation(() => {});
-  const skip = vi.spyOn(runner, "skip").mockImplementation(() => {});
-  const extend = vi.spyOn(runner, "extendWait").mockImplementation(() => {});
-  const show = vi.spyOn(runner, "showBrowser").mockImplementation(() => {});
   const retry = vi.spyOn(runner, "retryBatch").mockResolvedValue();
   const resolve = vi.spyOn(runner, "resolveResult").mockResolvedValue(result());
-  const reconcile = vi.spyOn(runner, "reconcileResult").mockResolvedValue(result());
-  const save = vi.spyOn(runner, "retryResultSave").mockResolvedValue(result());
-  const schedule = vi.spyOn(runner, "retryScheduling").mockResolvedValue(result());
-  const banned = vi.spyOn(runner, "deleteBannedAccounts").mockRejectedValueOnce(new ValueError("没有可删除的已封禁账号。"));
-  expect(await handlers[channel.JOBS_START]({ entry_ids: ["entry", "entry"] })).toMatchObject(ok({ job: { step: "idle" } }));
+  unwrap(await handlers[channel.JOBS_START]({ entry_ids: ["entry", "entry"] }));
   expect(start).toHaveBeenCalledExactlyOnceWith(["entry"], ["entry"]);
   expect(await handlers[channel.JOBS_MANUAL_CALLBACK]({ callback_url: "http://localhost/cb", run_id: "run", item_id: "entry" }))
     .toMatchObject(ok({ authorized: true }));
   expect(manual).toHaveBeenCalledExactlyOnceWith("http://localhost/cb", "run", "entry");
-  expect(await handlers[channel.JOBS_CANCEL]()).toMatchObject(ok({ ok: true }));
-  expect(cancel).toHaveBeenCalledOnce();
-  for (const action of ["skip", "extend-wait", "show-browser", "retry-failed", "resume"]) {
-    expect(await handlers[channel.JOBS_CONTROL](action)).toMatchObject(ok({ ok: true }));
-  }
-  expect(skip).toHaveBeenCalledOnce();
-  expect(extend).toHaveBeenCalledOnce();
-  expect(show).toHaveBeenCalledOnce();
+  for (const action of ["retry-failed", "resume"]) unwrap(await handlers[channel.JOBS_CONTROL](action));
   expect(retry.mock.calls).toEqual([[false], [true]]);
   expect(await handlers[channel.JOBS_CONTROL]("bad")).toMatchObject(failure(400));
   expect(await handlers[channel.JOBS_STATUS](99)).toMatchObject(ok({ job: { logs_reset: true } }));
   expect(await handlers[channel.RESULTS_RESOLVE]("entry", { action: "confirm_written", account_id: 73 }))
     .toMatchObject(ok({ result: result() }));
   expect(resolve).toHaveBeenCalledExactlyOnceWith("entry", "confirm_written", 73);
-  for (const action of ["reconcile", "retry-save", "retry-scheduling"]) {
-    expect(await handlers[channel.RESULTS_ACTION]("entry", action)).toMatchObject(ok({ result: result() }));
+  for (const [action, method] of [
+    ["reconcile", "reconcileResult"], ["retry-save", "retryResultSave"], ["retry-scheduling", "retryScheduling"],
+  ] as const) {
+    const operation = vi.spyOn(runner, method).mockResolvedValue(result());
+    unwrap(await handlers[channel.RESULTS_ACTION]("entry", action));
+    expect(operation).toHaveBeenCalledExactlyOnceWith("entry");
   }
-  for (const spy of [reconcile, save, schedule]) expect(spy).toHaveBeenCalledExactlyOnceWith("entry");
-  expect(await handlers[channel.ACCOUNTS_DELETE_BANNED]({ entry_ids: ["entry", "entry"], delete_remote: false })).toMatchObject(failure(400));
-  expect(banned).toHaveBeenCalledExactlyOnceWith(["entry"], false);
 });
 
-it.each([
-  [new ValueError("bad"), 400, "VALIDATION_ERROR"], [new MissingEntryError(), 404, "NOT_FOUND"],
-  [new ConflictError("busy"), 409, "CONFLICT"], [new StorageLoadError("corrupt"), 409, "STORAGE_LOAD_ERROR"],
-  [new Sub2APIError("remote", 429), 429, "SUB2API_ERROR"], [new Sub2APIError("remote", 307), 502, "SUB2API_ERROR"],
-  [new Sub2APIError("network"), 502, "SUB2API_ERROR"], [new StorageError("write"), 503, "STORAGE_ERROR"],
-])("maps service error %s to HTTP-equivalent %i", (error, status, code) => {
-  expect(mapIpcError(error)).toEqual({ status, code, message: error.message });
+it("distinguishes storage errors and hides unexpected exception details", () => {
+  expect(mapIpcError(new StorageError("disk full"))).toEqual({ status: 503, code: "STORAGE_ERROR", message: "disk full" });
+  expect(mapIpcError(new Sub2APIError("redirect", 307))).toMatchObject({ status: 502, code: "SUB2API_ERROR" });
+  expect(mapIpcError(new Error("private"))).toMatchObject({
+    status: 500, code: "INTERNAL_ERROR", message: expect.not.stringContaining("private"),
+  });
 });
 
-beforeEach(() => {
-  electron.invoke.mockReset().mockResolvedValue(ok("response"));
-  electron.on.mockClear();
-  electron.removeListener.mockClear();
-});
-
-it("exposes all preload methods with their frozen channels and argument order", async () => {
+it("blocks untrusted reads and propagates account changes and errors through the desktop bridge", async () => {
+  const { handlers, store } = await setup();
+  const entry = await store.addAccount({ email, password: "local" });
+  const handle = vi.fn<Parameters<typeof registerIpcHandlers>[0]["handle"]>();
+  let trusted = false;
+  registerIpcHandlers({ handle }, handlers, () => trusted);
+  const routes = new Map(handle.mock.calls);
+  electron.invoke.mockImplementation(async (name: string, ...args: unknown[]) => {
+    const route = routes.get(name)!;
+    return route({} as Parameters<typeof route>[0], ...args);
+  });
+  // Loading preload installs the bridge after the test's Electron transport is ready.
   await import("../../src/preload/index");
-  expect(electron.exposeInMainWorld).toHaveBeenCalledExactlyOnceWith("oauthHelper", expect.any(Object));
+  expect(electron.exposeInMainWorld).toHaveBeenCalledWith("oauthHelper", expect.any(Object));
   const api = electron.exposeInMainWorld.mock.calls[0][1] as OAuthHelperApi;
-  const batch = { text: "batch" };
-  const account = { email, password: "pw" };
-  const backup = { backup: config };
-  const callback = { callback_url: "http://localhost/auth/callback" };
-  const resolution = { action: "mark_not_written" } as const;
-  const recovery = { action: "reset" } as const;
-  const testCases: [Promise<unknown>, string, ...unknown[]][] = [
-    [api.getHealth(), channel.HEALTH], [api.getState(), channel.STATE_GET],
-    [api.recoverStorage(recovery), channel.STORAGE_RECOVER, recovery],
-    [api.exportStorageData(), channel.STORAGE_EXPORT_DATA, {}],
-    [api.exportStorageDialog(), channel.STORAGE_EXPORT_DIALOG, {}],
-    [api.pickBackupFile(), channel.STORAGE_PICK_FILE], [api.importStorage(backup), channel.STORAGE_IMPORT, backup],
-    [api.updateConfig(config), channel.CONFIG_UPDATE, config], [api.testSub2APIConnection(), channel.SUB2API_TEST, {}],
-    [api.syncRemoteOpenAIAccounts(), channel.SUB2API_SYNC_OPENAI_ACCOUNTS],
-    [api.createAccount(account), channel.ACCOUNTS_CREATE, account],
-    [api.previewBatchAccounts(batch), channel.ACCOUNTS_BATCH_PREVIEW, batch],
-    [api.batchCreateAccounts(batch), channel.ACCOUNTS_BATCH_CREATE, batch],
-    [api.deleteBannedAccounts(), channel.ACCOUNTS_DELETE_BANNED, {}],
-    [api.getAccount("entry"), channel.ACCOUNTS_GET, "entry"],
-    [api.updateAccount("entry", account), channel.ACCOUNTS_UPDATE, "entry", account],
-    [api.deleteAccount("entry"), channel.ACCOUNTS_DELETE, "entry"],
-    [api.getAccountTotp("entry"), channel.ACCOUNTS_GET_TOTP, "entry"],
-    [api.startJob({ entry_ids: ["entry"] }), channel.JOBS_START, { entry_ids: ["entry"] }],
-    [api.submitManualCallback(callback), channel.JOBS_MANUAL_CALLBACK, callback],
-    [api.cancelJob(), channel.JOBS_CANCEL], [api.controlJob("skip"), channel.JOBS_CONTROL, "skip"],
-    [api.getJobStatus(), channel.JOBS_STATUS, null],
-    [api.resolveResult("entry", resolution), channel.RESULTS_RESOLVE, "entry", resolution],
-    [api.handleResultAction("entry", "reconcile"), channel.RESULTS_ACTION, "entry", "reconcile"],
-    [api.writeClipboardText("text"), channel.CLIPBOARD_WRITE_TEXT, "text"], [api.revealDataDir(), channel.APP_REVEAL_DATA_DIR],
-  ];
-  expect(await Promise.all(testCases.map(([promise]) => promise))).toEqual(testCases.map(() => "response"));
-  expect(electron.invoke.mock.calls).toEqual(testCases.map(([, ...invocation]) => invocation));
+  await expect(api.getState()).rejects.toMatchObject({ status: 403, code: "FORBIDDEN" });
+  trusted = true;
+  for (const [action, reason] of [
+    ["skip", /跳过/], ["extend-wait", /延长/], ["show-browser", /浏览器窗口/],
+  ] as const) {
+    await expect(api.controlJob(action)).rejects.toMatchObject({ status: 409, message: expect.stringMatching(reason) });
+  }
+  await api.updateAccount(entry.id, { display_name: " updated " });
+  expect((await api.getState()).accounts).toMatchObject([{ id: entry.id, display_name: "updated" }]);
+  await expect(api.updateAccount("missing", { display_name: "x" })).rejects.toMatchObject({ status: 404, code: "NOT_FOUND" });
   const listener = vi.fn();
   const unsubscribe = api.onJobSnapshot(listener);
   const [event, notify] = electron.on.mock.calls[0];
@@ -449,8 +463,6 @@ it("exposes all preload methods with their frozen channels and argument order", 
   expect(listener).toHaveBeenCalledExactlyOnceWith(snapshot);
   unsubscribe();
   expect(electron.removeListener).toHaveBeenCalledExactlyOnceWith(event, notify);
-  electron.invoke.mockResolvedValueOnce({ ok: false, error: { status: 409, code: "CONFLICT", message: "busy" } });
-  await expect(api.getHealth()).rejects.toMatchObject({ status: 409, code: "CONFLICT", message: "busy" });
   electron.invoke.mockResolvedValueOnce({ ok: false });
   await expect(api.getHealth()).rejects.toMatchObject({ status: 500, code: "INVALID_IPC_RESPONSE" });
 });

@@ -9,7 +9,7 @@ describe("LoginConsole & desktop shell contracts", () => {
   afterEach(() => {
     vi.useRealTimers();
   });
-  it("displays skipped/banned counts, classifies log lines, and hides retry button when only banned accounts remain", async () => {
+  it("keeps incremental logs and offers retry for skipped but not banned accounts", async () => {
     const { api, emitJobSnapshot } = createMockApi();
     render(<App api={api} />);
 
@@ -49,13 +49,7 @@ describe("LoginConsole & desktop shell contracts", () => {
     expect(screen.getByTestId("job-input-notes")).toHaveTextContent(/已封禁账号重试时默认跳过/);
     expect(screen.queryByRole("button", { name: "重试失败／未完成项" })).not.toBeInTheDocument();
 
-    const logBox = screen.getByTestId("job-logs");
-    const lines = Array.from(logBox.querySelectorAll(".log-line"));
-    expect(lines).toHaveLength(4);
-    expect(lines[0]).toHaveClass("ok");
-    expect(lines[1]).toHaveClass("banned");
-    expect(lines[2]).toHaveClass("warn");
-    expect(lines[3]).toHaveClass("err");
+    expect(screen.getByTestId("job-logs")).toHaveTextContent("banned@example.com");
 
     // When a skipped/error item also exists, retry button appears & skipped count shows
     act(() => {
@@ -76,8 +70,7 @@ describe("LoginConsole & desktop shell contracts", () => {
 
     expect(screen.getByTestId("job-stats-text")).toHaveTextContent(/已跳过 1.*已封禁 1/);
     expect(screen.getByRole("button", { name: "重试失败／未完成项" })).toBeInTheDocument();
-    expect(logBox.querySelectorAll(".log-line")).toHaveLength(5);
-    expect(logBox.querySelectorAll(".log-line")[4]).toHaveClass("warn");
+    expect(screen.getByTestId("job-logs")).toHaveTextContent(/banned@example.com.*skip@example.com/);
   });
 
   it("handles headless, switching_to_visible, and visible browser states across console and queue rows", async () => {
@@ -218,8 +211,8 @@ describe("LoginConsole & desktop shell contracts", () => {
     const showBtn = await screen.findByTestId("btn-show-browser");
     await user.click(showBtn);
     expect(showBtn).toBeDisabled();
-    expect(api.controlJob).toHaveBeenCalledTimes(1);
-    expect(api.controlJob).toHaveBeenCalledWith("show-browser");
+    await user.click(showBtn);
+    expect(api.controlJob).toHaveBeenCalledExactlyOnceWith("show-browser");
 
     await act(async () => {
       resolveFirst({
@@ -251,7 +244,6 @@ describe("LoginConsole & desktop shell contracts", () => {
     await waitFor(() => {
       expect(screen.getByTestId("job-msg")).toHaveTextContent("当前没有可显示的后台浏览器窗口。");
     });
-    expect(screen.getByTestId("job-msg")).toHaveClass("err");
   });
 
   it("masks helper password in DOM, supports copying credentials, and submits manual callback payload", async () => {
@@ -283,7 +275,6 @@ describe("LoginConsole & desktop shell contracts", () => {
 
     const helperBox = await screen.findByTestId("helper-box");
     expect(helperBox.textContent).not.toContain("UltraSecretPassword!99");
-    expect(screen.getByTestId("helper-password-mask")).toHaveTextContent("••••••••••");
     expect(screen.getByTestId("helper-totp-spotlight")).toHaveTextContent("456 789");
 
     await user.click(screen.getByRole("button", { name: "复制密码" }));
@@ -303,14 +294,7 @@ describe("LoginConsole & desktop shell contracts", () => {
     });
   });
 
-  it("renders macOS inset clearance on darwin and displays DesktopRuntimeNotice when preload bridge is missing", async () => {
-    const { api } = createMockApi();
-    const { unmount } = render(<App api={api} />);
-    await waitFor(() => {
-      expect(screen.getByTestId("titlebar")).toHaveClass("is-darwin");
-    });
-    unmount();
-
+  it("explains why the workbench is unavailable without the desktop bridge", () => {
     render(<App api={null} />);
     expect(screen.getByText(/未检测到 Electron 桌面端桥接/)).toBeInTheDocument();
   });

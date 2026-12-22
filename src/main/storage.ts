@@ -5,7 +5,7 @@ import { basename, dirname, join } from "node:path";
 import { isPlainObject } from "../shared/backupInspect";
 import {
   CONFIG_FIELD_KEYS, CONFIG_FIELDS_SET, CONFIG_LABELS, DEFAULT_CONFIG,
-  type AccountCreateRequest, type AccountEntry, type AccountUpdateRequest, type ApiKeyAction,
+  type AccountCreateRequest, type AccountEntry, type AccountIdentity, type AccountUpdateRequest, type ApiKeyAction,
   type BatchSnapshot, type ConfigImportSummary, type DuplicateStrategy, type ExportedBackup,
   type ExportScope, type ImportStorageReport, type RecoverAction, type RunResult,
   type SerializedAccount, type StorageStatus, type Sub2APIConfig,
@@ -16,7 +16,8 @@ import {
   accountCreateSchema, accountUpdateSchema, backupAccountSchema, batchSnapshotSchema,
   configSchema, storedAccountSchema, validate,
 } from "./schemas";
-import { emailKey, generateTotp, normalizeTotpSecret } from "./totpUtils";
+import { emailKey } from "../shared/accountIdentity";
+import { generateTotp, normalizeTotpSecret } from "./totpUtils";
 
 const clone = structuredClone;
 const invalidBackupFormat = "备份文件格式无效：需包含 config（可选 accounts）或有效的连接配置对象。";
@@ -410,6 +411,11 @@ export class StateStore {
 
   listAccounts(): AccountEntry[] {
     return this.snapshotAccounts();
+  }
+
+  // Read-only matching input. Avoid cloning passwords, TOTP secrets and run history on each poll.
+  get accountIdentities(): readonly AccountIdentity[] {
+    return this.state.accounts;
   }
 
   snapshotAccounts(): AccountEntry[] {

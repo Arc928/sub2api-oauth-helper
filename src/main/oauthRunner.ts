@@ -10,12 +10,11 @@ import { ConflictError, MissingEntryError, ValueError } from "./errors";
 import { AccountBanned, parseProxySettings } from "./loginDetectors";
 import { localTimestamp, serializeAccount, StateStore, StorageError } from "./storage";
 import { OAUTH_OPERATION_KEY, Sub2APIClient, Sub2APIError, UncertainRemoteResult } from "./sub2apiClient";
-import { emailKey } from "./totpUtils";
+import { emailKey, extractRemoteAccountEmails, hasEmailMismatch } from "../shared/accountIdentity";
 
 const uid = () => randomUUID().replace(/-/g, "");
 const errorMessage = (error: unknown): string => error instanceof Error ? error.message || error.name : String(error);
 const connected = (config: Sub2APIConfig) => Boolean(config.base_url && config.api_key);
-const normalizedEmail = (email: string) => emailKey(email.trim());
 
 type Client = Pick<Sub2APIClient,
   "listOpenAIAccounts" | "getOpenAIAccount" | "generateOpenAIAuthUrl" | "exchangeOpenAICode" |
@@ -49,11 +48,12 @@ function hasOperation(account: RemoteOpenAIAccount, operationId: string): boolea
   return Boolean(operationId && account.extra?.[OAUTH_OPERATION_KEY] === operationId);
 }
 
-function verifyTargetEmail(account: RemoteOpenAIAccount, email: string): void {
-  const emails = Sub2APIClient.accountEmails(account);
-  if (emails.size && (emails.size !== 1 || !emails.has(normalizedEmail(email)))) {
+function verifyTargetEmail(account: RemoteOpenAIAccount, email: string): boolean {
+  const emails = extractRemoteAccountEmails(account);
+  if (hasEmailMismatch(emails, emailKey(email))) {
     throw new Sub2APIError("目标账号 #" + account.id + " 的邮箱（" + [...emails].sort().join("、") + "）与 " + email + " 不符。");
   }
+  return emails.size > 0;
 }
 
 function confirmWritten(result: RunResult, account: RemoteOpenAIAccount, source: string): void {
@@ -518,7 +518,7 @@ export class OAuthJobManager {
       await this.saveResult(entry.id, result);
       this.log("[" + entry.email + "] 已兑换授权码。");
       this.checkCancelled();
-      if (typeof tokens.email !== "string" || normalizedEmail(tokens.email) !== normalizedEmail(entry.email)) {
+      if (typeof tokens.email !== "string" || emailKey(tokens.email) !== emailKey(entry.email)) {
         throw new Sub2APIError("授权邮箱与本地账号 " + entry.email + " 不符或缺失，请在浏览器中使用该账号重新授权。");
       }
       if (accountId !== null) {
@@ -667,8 +667,9 @@ export class OAuthJobManager {
       }
     } else {
       const accounts = await client.listOpenAIAccounts("", 200, this.forcedShutdown.signal);
+      const key = emailKey(result.email);
       candidates = accounts.filter((account) => hasOperation(account, result.operation_id) ||
-        Sub2APIClient.accountEmails(account).has(normalizedEmail(result.email)));
+        extractRemoteAccountEmails(account).has(key));
       for (const item of candidates.slice(0, 20)) {
         try {
           const account = await client.getOpenAIAccount(item.id, this.forcedShutdown.signal);
@@ -727,8 +728,7 @@ export class OAuthJobManager {
       }
       await this.withClient(this.maintenanceConfig(result), async (client) => {
         const account = await client.getOpenAIAccount(id, this.forcedShutdown.signal);
-        verifyTargetEmail(account, result.email);
-        if (!Sub2APIClient.accountEmails(account).size && !hasOperation(account, result.operation_id)) {
+        if (!verifyTargetEmail(account, result.email) && !hasOperation(account, result.operation_id)) {
           throw new Sub2APIError("无法确认目标账号的邮箱或操作标识，请在 Sub2API 中核对。", 409);
         }
         if (account.schedulable !== true) await this.receipt((signal) => client.enableAccountScheduling(id, signal));
@@ -860,7 +860,7 @@ export class OAuthJobManager {
       throw new Sub2APIError("目标账号 ID #" + targetId + " 与上次写入 ID #" + lastId + " 不一致，请核实后再删除。", 409);
     }
     const id = item.account_id!;
-    const email = normalizedEmail(entry.email);
+    const email = emailKey(entry.email);
     if (remoteDeleted.has(id)) {
       if (remoteDeleted.get(id) !== email) {
         throw new Sub2APIError("目标账号 #" + id + " 的邮箱与 " + entry.email + " 不符，已跳过删除。", 409);
@@ -876,8 +876,7 @@ export class OAuthJobManager {
       if (!(error instanceof Sub2APIError) || error.statusCode !== 404) throw error;
     }
     if (account) {
-      if (Sub2APIClient.accountEmails(account).size) verifyTargetEmail(account, entry.email);
-      else if (!hasOperation(account, entry.run_result?.operation_id ?? "")) {
+      if (!verifyTargetEmail(account, entry.email) && !hasOperation(account, entry.run_result?.operation_id ?? "")) {
         throw new Sub2APIError("无法确认远端账号 #" + id + " 的邮箱，已跳过删除。", 409);
       }
       if (this.closing) throw new Sub2APIError("服务正在关闭，已保留本地记录。");

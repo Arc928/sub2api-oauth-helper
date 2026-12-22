@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
 import { App } from "@renderer/App";
 import type { ImportStorageReport } from "@shared/types";
-import { createMockApi, makeAccount, makeConfig, makeJob, makeState } from "./helpers/mockApi";
+import { createMockApi, makeAccount, makeConfig, makeJob, makeState, makeSyncSnapshot } from "./helpers/mockApi";
 
 function makeJsonFile(data: unknown, name = "backup.json"): File {
   const text = typeof data === "string" ? data : JSON.stringify(data);
@@ -26,7 +26,6 @@ describe("BackupView & storage recovery contracts", () => {
 
     await screen.findByTestId("storage-recovery-banner");
     expect(screen.getByRole("alert")).toHaveTextContent("状态文件损坏");
-    expect(screen.getByRole("button", { name: "从备份恢复" })).toBeInTheDocument();
     expect(screen.queryByTestId("backup-export-btn")).not.toBeInTheDocument();
     expect(screen.getByTestId("backup-preview-btn")).toBeDisabled();
 
@@ -231,26 +230,18 @@ describe("BackupView & storage recovery contracts", () => {
       accounts: [makeAccount({ id: "keep", email: "keep@example.com" })],
     });
 
-    // First populate connection cache in Settings so we can verify connection_changed resets it
-    api.testSub2APIConnection.mockResolvedValueOnce({
-      ok: true,
-      resources: {
-        groups: { ok: true, items: [{ id: 1, name: "g1" }], count: 1, complete: true },
-        proxies: { ok: true, items: [{ id: 2, name: "p1" }], count: 1, complete: true },
-        openai_accounts: { ok: true, items: [], count: 0, complete: true },
-      },
-      groups: [{ id: 1, name: "g1" }],
-      proxies: [{ id: 2, name: "p1" }],
-      openai_accounts: [],
-    });
-
-    render(<App api={api} initialView="settings" />);
+    api.getCachedRemoteSync.mockResolvedValue(makeSyncSnapshot());
+    render(<App api={api} />);
+    await user.click(await screen.findByRole("button", { name: "暂停自动同步" }));
+    await screen.findByTestId("remote-sync-bar");
+    await user.click(screen.getByRole("button", { name: /连接与策略/ }));
     await user.click(await screen.findByRole("button", { name: /测试连接并加载分组/ }));
     await waitFor(() => {
       expect(screen.getByTestId("conn-status-pill")).toHaveTextContent("已连接");
     });
 
-    // Switch to Backup view
+    await user.click(screen.getByRole("button", { name: /工作台/ }));
+    expect(screen.getByTestId("remote-sync-bar")).toHaveTextContent("中转站已同步");
     await user.click(screen.getByRole("button", { name: /配置与备份/ }));
 
     const previewResponse: ImportStorageReport = {
@@ -325,7 +316,7 @@ describe("BackupView & storage recovery contracts", () => {
     expect(panel).toHaveTextContent("未设置（将清空）");
     expect(panel).toHaveTextContent("dup<img src=x>@example.com");
     expect(panel).toHaveTextContent("lock<script>@example.com");
-    expect(screen.getByTestId("backup-key-note")).toHaveClass("is-warn");
+    expect(screen.getByTestId("backup-key-note")).toHaveTextContent(/清空/);
 
     // Simulate post-write getState() failing
     api.getState.mockRejectedValueOnce(new Error("网络超时"));
@@ -339,8 +330,10 @@ describe("BackupView & storage recovery contracts", () => {
     // Confirm button & preview panel are immediately gone (cannot double-import)
     expect(screen.queryByTestId("backup-confirm-btn")).not.toBeInTheDocument();
     expect(screen.queryByTestId("backup-preview-panel")).not.toBeInTheDocument();
-    // Connection cache reset because connection_changed === true
+    // Even if refresh fails, the previous relay must no longer be visible.
     expect(screen.getByTestId("conn-status-pill")).toHaveTextContent("未测试连接");
+    await user.click(screen.getByRole("button", { name: /工作台/ }));
+    expect(screen.queryByTestId("remote-sync-bar")).not.toBeInTheDocument();
   });
 
   it("locks import controls while a job is running and re-enables once finished", async () => {
@@ -447,7 +440,6 @@ describe("BackupView & storage recovery contracts", () => {
     expect(panel).toHaveTextContent("将保留本地现有密钥");
     expect(panel).toHaveTextContent("无字段变更");
     expect(panel).toHaveTextContent("本次跳过账号导入（文件内含 4 个账号）");
-    expect(screen.getByTestId("backup-key-note")).toHaveClass("is-ok");
 
     await user.click(screen.getByTestId("backup-confirm-btn"));
     await waitFor(() => {

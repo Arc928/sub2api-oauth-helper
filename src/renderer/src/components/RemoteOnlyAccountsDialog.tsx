@@ -4,7 +4,7 @@ import { Copy, Inbox, Search, X } from "lucide-react";
 import type {
   RemoteHealthCategory,
   RemoteOnlyAccountItem,
-} from "@renderer/lib/remoteSync";
+} from "@shared/remoteSync";
 import { RemoteAccountMetrics } from "./RemoteAccountMetrics";
 
 export interface RemoteOnlyAccountsDialogProps {

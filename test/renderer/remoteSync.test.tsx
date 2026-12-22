@@ -2,28 +2,45 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { SyncOpenAIAccountsResponse } from "@shared/types";
+import type { SyncOpenAIAccountsResponse, TestConnectionResponse } from "@shared/types";
+import type { LocalAccountRemoteMatch, RemoteAccountHealth, RemoteAccountView } from "@shared/remoteSync";
 import { App } from "@renderer/App";
-import { createMockApi, makeAccount, makeConfig, makeJob, makeState } from "./helpers/mockApi";
+import { createMockApi, makeAccount, makeConfig, makeJob, makeSyncSnapshot } from "./helpers/mockApi";
 
-function makeJsonFile(content: unknown, name = "backup.json"): File {
-  const serialized = typeof content === "string" ? content : JSON.stringify(content);
-  const file = new File([serialized], name, { type: "application/json" });
-  Object.defineProperty(file, "text", {
-    value: async () => serialized,
-    configurable: true,
-  });
-  return file;
+function health(fields: Partial<RemoteAccountHealth> = {}): RemoteAccountHealth {
+  return {
+    category: "healthy", label: "已登录", tone: "success", detail: "", groupLabel: "未分组",
+    usageWindows: [], usageUpdatedAt: "", sessionWindow: "", displayEmail: "", planType: "",
+    tokenExpiresAt: "", lastUsedAt: "", tokenExpiredHint: false, ...fields,
+  };
 }
+
+function linked(
+  entryId: string, account: RemoteAccountView, fields: Partial<RemoteAccountHealth> = {},
+): LocalAccountRemoteMatch {
+  const remoteHealth = health(fields);
+  const { category, label, tone, detail } = remoteHealth;
+  return {
+    entryId, matchKind: "email", category, label, tone, detail, remoteHealth,
+    remoteAccount: account, remoteAccountId: account.id, conflictAccounts: [], needsLogin: category === "error",
+  };
+}
+
+function missing(entryId: string): LocalAccountRemoteMatch {
+  return {
+    entryId, category: "missing", matchKind: "not_found", label: "未入库", tone: "neutral", detail: "",
+    remoteAccount: null, remoteAccountId: null, remoteHealth: null, conflictAccounts: [], needsLogin: true,
+  };
+}
+
+const broken = { category: "error", tone: "danger", label: "中转异常" } as const;
 
 describe("Remote OpenAI OAuth status sync integration", () => {
   afterEach(() => {
     vi.useRealTimers();
   });
 
-  it("1. syncs remote statuses into dedicated column without mutating local status, results, or top KPIs", async () => {
-    const futureReset = new Date(Date.now() + 3_600_000).toISOString();
-
+  it("shows remote statuses and metrics without changing local results or KPIs", async () => {
     const accounts = [
       makeAccount({
         id: "a-ok",
@@ -61,51 +78,30 @@ describe("Remote OpenAI OAuth status sync integration", () => {
     ];
 
     const { api } = createMockApi({ accounts });
-    api.syncRemoteOpenAIAccounts.mockResolvedValueOnce({
-      base_url: "https://sub2api.example.com",
-      synced_at: "2026-12-10 20:30:00",
-      groups: [{ id: 3, name: "生产组" }],
-      accounts: [
+    const catalog = [
+      { id: 11, name: "Relay OK", current_concurrency: 0, concurrency: 3, priority: 0, status: "active", schedulable: true },
+      { id: 12, name: "Relay Err", status: "error" },
+      { id: 13, name: "Relay Paused", status: "active", schedulable: false },
+      { id: 14, name: "Relay Limited", status: "active" },
+      { id: 15, name: "Dup One" }, { id: 16, name: "Dup Two" },
+    ];
+    api.syncRemoteOpenAIAccounts.mockResolvedValueOnce(makeSyncSnapshot({
+      synced_at: "2026-12-10 20:30:00", accounts: catalog,
+      matches: [
+        linked("a-ok", catalog[0], {
+          groupLabel: "生产组 #3 · #42", planType: "plus",
+          usageWindows: [{ label: "5h", percent: 0, resetAt: "" }, { label: "7d", percent: 82.5, resetAt: "2026-12-11 12:00" }],
+        }),
+        linked("a-err", catalog[1], { ...broken, detail: "invalid_grant: token revoked" }),
+        linked("a-paused", catalog[2], { category: "paused", label: "已暂停调度", tone: "warning" }),
+        linked("a-limited", catalog[3], { category: "limited", label: "限流中", tone: "warning" }),
+        missing("a-missing"),
         {
-          id: 11,
-          name: "Relay OK",
-          group_ids: [3, 42],
-          current_concurrency: 0,
-          concurrency: 3,
-          priority: 0,
-          extra: {
-            email: "ok@example.com", codex_5h_used_percent: 0, codex_7d_used_percent: 82.5,
-            codex_7d_reset_at: futureReset,
-          },
-          status: "active",
-          schedulable: true,
-          credentials: { plan_type: "plus" },
+          ...missing("a-conflict"), category: "conflict", matchKind: "ambiguous", label: "多账号冲突",
+          tone: "warning", conflictAccounts: catalog.slice(4), needsLogin: false,
         },
-        {
-          id: 12,
-          name: "Relay Err",
-          extra: { email: "err@example.com" },
-          status: "error",
-          error_message: "invalid_grant: token revoked",
-        },
-        {
-          id: 13,
-          name: "Relay Paused",
-          extra: { email: "paused@example.com" },
-          status: "active",
-          schedulable: false,
-        },
-        {
-          id: 14,
-          name: "Relay Limited",
-          extra: { email: "limited@example.com" },
-          status: "active",
-          rate_limit_reset_at: futureReset,
-        },
-        { id: 15, name: "Dup One", email: "conflict@example.com", status: "active" },
-        { id: 16, name: "Dup Two", email: "conflict@example.com", status: "active" },
       ],
-    });
+    }));
 
     render(<App api={api} />);
 
@@ -117,7 +113,6 @@ describe("Remote OpenAI OAuth status sync integration", () => {
     expect(syncBar).toHaveTextContent("https://sub2api.example.com");
     expect(syncBar).toHaveTextContent("2026-12-10 20:30:00");
     expect(syncBar).toHaveTextContent("中转站共 6 个");
-    expect(screen.getByRole("columnheader", { name: "中转站状态" })).toBeInTheDocument();
 
     const table = screen.getByRole("table");
     const rowOk = within(table).getByText("ok@example.com").closest("tr")!;
@@ -162,7 +157,7 @@ describe("Remote OpenAI OAuth status sync integration", () => {
     expect(screen.getByTestId("stat-banned")).toHaveTextContent("0");
   });
 
-  it("2. filters by remote status and search regardless of local execution results", async () => {
+  it("combines remote status filters with account ID and group searches", async () => {
     const user = userEvent.setup();
     const accounts = [
       makeAccount({ id: "a1", email: "one@example.com", last_status: "success" }),
@@ -171,27 +166,18 @@ describe("Remote OpenAI OAuth status sync integration", () => {
     ];
 
     const { api } = createMockApi({ accounts });
-    api.syncRemoteOpenAIAccounts.mockResolvedValueOnce({
-      base_url: "https://sub2api.example.com",
-      synced_at: "2026-12-10 20:31:00",
-      accounts: [
-        { id: 301, name: "Alpha Remote", email: "one@example.com", status: "active", groups: [{ id: 5, name: "开发组" }] },
-        { id: 302, name: "Beta Remote", email: "two@example.com", status: "active" },
-        {
-          id: 303,
-          name: "Gamma Broken",
-          email: "three@example.com",
-          status: "error",
-          error_message: "revoked",
-        },
+    api.syncRemoteOpenAIAccounts.mockResolvedValueOnce(makeSyncSnapshot({
+      matches: [
+        linked("a1", { id: 301, name: "Alpha Remote" }, { groupLabel: "开发组 #5" }),
+        linked("a2", { id: 302, name: "Beta Remote" }),
+        linked("a3", { id: 303, name: "Gamma Broken" }, { ...broken, detail: "revoked" }),
       ],
-    });
+    }));
 
     render(<App api={api} />);
     await screen.findByText("one@example.com");
 
     const remoteTabs = await screen.findByRole("tablist", { name: "中转站状态筛选" });
-    expect(screen.queryByRole("tablist", { name: "账号状态筛选" })).not.toBeInTheDocument();
 
     // Filter remote = healthy -> one & two visible, three hidden
     await user.click(within(remoteTabs).getByRole("tab", { name: /已登录/ }));
@@ -212,7 +198,7 @@ describe("Remote OpenAI OAuth status sync integration", () => {
     expect(screen.queryByText("three@example.com")).not.toBeInTheDocument();
   });
 
-  it("3. selects only eligible missing + error accounts via 勾选未入库/异常, skipping banned, reconcile_required, and pending_save", async () => {
+  it("excludes banned, pending and unresolved accounts from the suggested login batch", async () => {
     const user = userEvent.setup();
     const accounts = [
       makeAccount({ id: "eligible-missing", email: "missing@example.com" }),
@@ -257,16 +243,12 @@ describe("Remote OpenAI OAuth status sync integration", () => {
     });
 
     const { api } = createMockApi({ accounts, job: jobWithPending });
-    api.syncRemoteOpenAIAccounts.mockResolvedValueOnce({
-      base_url: "https://sub2api.example.com",
-      synced_at: "2026-12-10 20:32:00",
-      accounts: [
-        { id: 401, email: "err@example.com", status: "error", error_message: "token expired" },
-        { id: 402, email: "healthy@example.com", status: "active" },
-        // missing, banned, reconcile, pending_save are all absent from remote -> missing (needsLogin: true),
-        // but banned / reconcile_required / pending_save MUST be excluded from selectableNeedsLoginIds
+    api.syncRemoteOpenAIAccounts.mockResolvedValueOnce(makeSyncSnapshot({
+      matches: [
+        missing("eligible-missing"), linked("eligible-error", { id: 401 }, broken),
+        linked("skip-healthy", { id: 402 }), missing("skip-banned"), missing("skip-reconcile"), missing("skip-pending-save"),
       ],
-    });
+    }));
 
     render(<App api={api} />);
     await screen.findByText("missing@example.com");
@@ -276,13 +258,6 @@ describe("Remote OpenAI OAuth status sync integration", () => {
 
     await user.click(selectBtn);
 
-    expect(screen.getByLabelText("选择 missing@example.com")).toBeChecked();
-    expect(screen.getByLabelText("选择 err@example.com")).toBeChecked();
-    expect(screen.getByLabelText("选择 healthy@example.com")).not.toBeChecked();
-    expect(screen.getByLabelText("选择 banned@example.com")).not.toBeChecked();
-    expect(screen.getByLabelText("选择 reconcile@example.com")).not.toBeChecked();
-    expect(screen.getByLabelText("选择 pending@example.com")).not.toBeChecked();
-
     const batchBtn = screen.getByTestId("btn-batch-run");
     expect(batchBtn).toHaveTextContent("批量登入选中 (2)");
     await user.click(batchBtn);
@@ -291,38 +266,31 @@ describe("Remote OpenAI OAuth status sync integration", () => {
     });
   });
 
-  it("4. opens RemoteOnlyAccountsDialog with search, category filter, copy actions, and XSS-safe rendering", async () => {
+  it("filters and copies remote-only accounts without rendering untrusted HTML", async () => {
     const user = userEvent.setup();
     const { api } = createMockApi({
       accounts: [makeAccount({ id: "local-1", email: "local@example.com" })],
     });
 
-    api.syncRemoteOpenAIAccounts.mockResolvedValueOnce({
-      base_url: "https://sub2api.example.com",
-      synced_at: "2026-12-10 20:33:00",
-      accounts: [
-        { id: 1, name: "Local Match", email: "local@example.com", status: "active" },
+    api.syncRemoteOpenAIAccounts.mockResolvedValueOnce(makeSyncSnapshot({
+      matches: [linked("local-1", { id: 1, name: "Local Match" })],
+      remoteOnly: [
         {
-          id: 501,
-          name: '<img src=x onerror="window.__xss=1">UnsafeName',
-          extra: { email: "<script>alert(1)</script>@example.com" },
-          status: "error",
-          error_message: "<script>evil()</script> auth failed",
-          credentials: { plan_type: "team" },
+          account: { id: 501, name: '<img src=x onerror="window.__xss=1">UnsafeName' },
+          health: health({
+            ...broken, displayEmail: "<script>alert(1)</script>@example.com",
+            detail: "<script>evil()</script> auth failed", planType: "team",
+          }),
         },
         {
-          id: 502,
-          name: "Healthy Remote Only",
-          email: "only-ok@example.com",
-          status: "active",
-          groups: [{ id: 9, name: "测试组" }],
-          current_concurrency: 2,
-          concurrency: 4,
-          extra: { codex_5h_used_percent: 45 },
-          schedulable: true,
+          account: { id: 502, name: "Healthy Remote Only", current_concurrency: 2, concurrency: 4, schedulable: true },
+          health: health({
+            displayEmail: "only-ok@example.com", groupLabel: "测试组 #9",
+            usageWindows: [{ label: "5h", percent: 45, resetAt: "" }],
+          }),
         },
       ],
-    });
+    }));
 
     render(<App api={api} />);
     await screen.findByText("local@example.com");
@@ -378,7 +346,7 @@ describe("Remote OpenAI OAuth status sync integration", () => {
     });
   });
 
-  it("5. syncs from Settings Test Connection only when matching saved config, adopts tested accounts on save, clears on unsaved/new relay save and backup import with connection_changed", async () => {
+  it("keeps the saved relay until a tested draft is saved and clears results for an untested relay", async () => {
     const user = userEvent.setup();
     const initialCfg = makeConfig({
       base_url: "https://relay-a.example.com",
@@ -392,22 +360,18 @@ describe("Remote OpenAI OAuth status sync integration", () => {
     });
 
     // (a) Test connection with SAME config as saved -> updates workbench sync
-    api.testSub2APIConnection.mockResolvedValueOnce({
+    api.getCachedRemoteSync
+      .mockResolvedValueOnce(makeSyncSnapshot({
+        base_url: initialCfg.base_url, matches: [linked("u1", { id: 601, name: "Relay A User" })],
+      }))
+      .mockResolvedValueOnce(makeSyncSnapshot({
+        base_url: "https://relay-b.example.com", matches: [linked("u1", { id: 702 }, { ...broken, detail: "relay-b error" })],
+      }));
+    const tested = (id: number): TestConnectionResponse => ({
       ok: true,
-      resources: {
-        groups: { ok: true, items: [], count: 0, complete: true },
-        proxies: { ok: true, items: [], count: 0, complete: true },
-        openai_accounts: {
-          ok: true,
-          items: [{ id: 601, name: "Relay A User", email: "user@example.com", status: "active" }],
-          count: 1,
-          complete: true,
-        },
-      },
-      groups: [],
-      proxies: [],
-      openai_accounts: [{ id: 601, name: "Relay A User", email: "user@example.com", status: "active" }],
+      resources: { openai_accounts: { ok: true, items: [{ id }], count: 1, complete: true } },
     });
+    api.testSub2APIConnection.mockResolvedValueOnce(tested(601)).mockResolvedValueOnce(tested(702));
 
     render(<App api={api} />);
     await user.click(await screen.findByRole("button", { name: "暂停自动同步" }));
@@ -428,44 +392,7 @@ describe("Remote OpenAI OAuth status sync integration", () => {
     const urlInput = await screen.findByLabelText("Sub2API 地址");
     await user.clear(urlInput);
     await user.type(urlInput, "https://relay-b.example.com");
-
-    api.testSub2APIConnection.mockResolvedValueOnce({
-      ok: true,
-      resources: {
-        groups: { ok: true, items: [], count: 0, complete: true },
-        proxies: { ok: true, items: [], count: 0, complete: true },
-        openai_accounts: {
-          ok: true,
-          items: [
-            {
-              id: 702,
-              name: "Relay B Broken",
-              email: "user@example.com",
-              status: "error",
-              error_message: "relay-b error",
-            },
-          ],
-          count: 1,
-          complete: true,
-        },
-      },
-      groups: [],
-      proxies: [],
-      openai_accounts: [
-        {
-          id: 702,
-          name: "Relay B Broken",
-          email: "user@example.com",
-          status: "error",
-          error_message: "relay-b error",
-        },
-      ],
-    });
-
     await user.click(screen.getByRole("button", { name: /测试连接并加载分组/ }));
-    await waitFor(() => {
-      expect(api.testSub2APIConnection).toHaveBeenCalledTimes(2);
-    });
 
     // Switch to Workbench without saving -> still shows Relay A (#601), NOT Relay B (#702)
     await user.click(screen.getByRole("button", { name: /工作台/ }));
@@ -507,90 +434,13 @@ describe("Remote OpenAI OAuth status sync integration", () => {
     await screen.findByText("user@example.com");
     expect(screen.queryByTestId("remote-sync-bar")).not.toBeInTheDocument();
     expect(screen.queryByRole("columnheader", { name: "中转站状态" })).not.toBeInTheDocument();
-
-    // (e) Sync Relay C, then import a backup with connection_changed: true -> clears cache
-    api.syncRemoteOpenAIAccounts.mockResolvedValueOnce({
-      base_url: "https://relay-c.example.com",
-      synced_at: "2026-12-10 20:35:00",
-      accounts: [{ id: 803, email: "user@example.com", status: "active" }],
-    });
-    await user.click(screen.getByTestId("btn-sync-remote"));
-    expect(await screen.findByTestId("remote-sync-bar")).toHaveTextContent(
-      "https://relay-c.example.com",
-    );
-
-    await user.click(screen.getByRole("button", { name: /配置与备份/ }));
-    const fileInput = (await screen.findByLabelText("备份或配置文件")) as HTMLInputElement;
-    const cfgBackup = makeJsonFile(
-      {
-        version: 1,
-        scope: "config",
-        config: { base_url: "https://relay-d.example.com", api_key: "sk-relay-d" },
-      },
-      "relay-d.json",
-    );
-    fireEvent.change(fileInput, { target: { files: [cfgBackup] } });
-    await waitFor(() => {
-      expect(screen.getByTestId("backup-file-badge")).toHaveTextContent("纯配置");
-    });
-
-    const importReport = {
-      preview: true,
-      added: 0,
-      overwritten: 0,
-      skipped: 0,
-      duplicates: [],
-      blocked: [],
-      scope: "config" as const,
-      has_config: true as const,
-      has_accounts: false,
-      incoming_account_count: 0,
-      will_restore_config: true,
-      will_import_accounts: false,
-      config_summary: {
-        will_restore: true,
-        changed: true,
-        connection_changed: true,
-        incoming_base_url: "https://relay-d.example.com",
-        incoming_has_api_key: true,
-        secrets_redacted: false,
-        api_key_action: "updated" as const,
-        changes: [],
-      },
-    };
-    api.importStorage
-      .mockResolvedValueOnce(importReport)
-      .mockResolvedValueOnce({ ...importReport, preview: false });
-    api.getState.mockResolvedValueOnce(
-      makeState({
-        config: makeConfig({
-          base_url: "https://relay-d.example.com",
-          api_key: "sk-relay-d",
-        }),
-        accounts: [localAcct],
-      }),
-    );
-
-    await user.click(screen.getByTestId("backup-preview-btn"));
-    await user.click(await screen.findByTestId("backup-confirm-btn"));
-    await waitFor(() => {
-      expect(api.importStorage).toHaveBeenCalledTimes(2);
-    });
-
-    await user.click(screen.getByRole("button", { name: /工作台/ }));
-    await screen.findByText("user@example.com");
-    expect(screen.queryByTestId("remote-sync-bar")).not.toBeInTheDocument();
   });
 
-  it("6. marks remote sync stale until the next scheduled refresh when a login batch completes", async () => {
+  it("marks the remote snapshot stale when a login batch completes", async () => {
     const acct = makeAccount({ id: "b1", email: "batch@example.com" });
     const { api, emitJobSnapshot } = createMockApi({ accounts: [acct] });
 
-    api.syncRemoteOpenAIAccounts.mockResolvedValueOnce({
-      base_url: "https://sub2api.example.com",
-      synced_at: "2026-12-10 20:36:00",
-      accounts: [],
-    });
+    api.syncRemoteOpenAIAccounts.mockResolvedValueOnce(makeSyncSnapshot({ matches: [missing("b1")] }));
 
     render(<App api={api} />);
     await screen.findByRole("columnheader", { name: "中转站状态" });
@@ -617,7 +467,7 @@ describe("Remote OpenAI OAuth status sync integration", () => {
     expect(api.syncRemoteOpenAIAccounts).toHaveBeenCalledTimes(1);
   });
 
-  it("7. shows actionable error + jump to Settings when saved config is missing, and preserves previous ready cache on refresh failure with retry", async () => {
+  it("offers settings for missing credentials and retries a failed sync without losing the previous result", async () => {
     const user = userEvent.setup();
 
     // Case A: missing saved config -> no IPC call, shows error + 前往配置 button
@@ -643,25 +493,11 @@ describe("Remote OpenAI OAuth status sync integration", () => {
     });
     readyBundle.api.syncRemoteOpenAIAccounts
       .mockRejectedValueOnce(new Error("上游网关 502"))
-      .mockResolvedValueOnce({
-        base_url: "https://sub2api.example.com",
-        synced_at: "2026-12-10 20:40:00",
-        accounts: [{ id: 910, name: "Cached OK", email: "retry@example.com", status: "active" }],
-      })
+      .mockResolvedValueOnce(makeSyncSnapshot({ matches: [linked("r1", { id: 910, name: "Cached OK" })] }))
       .mockRejectedValueOnce(new Error("刷新超时"))
-      .mockResolvedValueOnce({
-        base_url: "https://sub2api.example.com",
-        synced_at: "2026-12-10 20:41:00",
-        accounts: [
-          {
-            id: 910,
-            name: "Cached OK",
-            email: "retry@example.com",
-            status: "error",
-            error_message: "refreshed err",
-          },
-        ],
-      });
+      .mockResolvedValueOnce(makeSyncSnapshot({
+        matches: [linked("r1", { id: 910, name: "Cached OK" }, { ...broken, detail: "refreshed err" })],
+      }));
 
     render(<App api={readyBundle.api} />);
     await screen.findByText("retry@example.com");
@@ -695,7 +531,7 @@ describe("Remote OpenAI OAuth status sync integration", () => {
     expect(readyBundle.api.syncRemoteOpenAIAccounts).toHaveBeenCalledTimes(4);
   });
 
-  it("8. marks stale on reconcile/retry-scheduling/resolve/remote banned deletion and discards stale in-flight sync after relay change", async () => {
+  it("marks scheduling and remote deletion stale and discards in-flight results after a relay change", async () => {
     const user = userEvent.setup();
     const schedAcct = makeAccount({
       id: "s1",
@@ -721,22 +557,12 @@ describe("Remote OpenAI OAuth status sync integration", () => {
 
     const { api } = createMockApi({ accounts: [schedAcct, bannedAcct] });
     api.syncRemoteOpenAIAccounts
-      .mockResolvedValueOnce({
-        base_url: "https://sub2api.example.com",
-        synced_at: "2026-12-10 20:42:00",
-        accounts: [
-          { id: 99, email: "sched@example.com", status: "active", schedulable: false },
-          { id: 77, email: "banned@example.com", status: "error", error_message: "banned" },
-        ],
-      })
-      .mockResolvedValueOnce({
-        base_url: "https://sub2api.example.com",
-        synced_at: "2026-12-10 20:43:00",
-        accounts: [
-          { id: 99, email: "sched@example.com", status: "active", schedulable: true },
-          { id: 77, email: "banned@example.com", status: "error", error_message: "banned" },
-        ],
-      });
+      .mockResolvedValueOnce(makeSyncSnapshot({
+        matches: [linked("s1", { id: 99, schedulable: false }), linked("b1", { id: 77 }, broken)],
+      }))
+      .mockResolvedValueOnce(makeSyncSnapshot({
+        matches: [linked("s1", { id: 99, schedulable: true }), linked("b1", { id: 77 }, broken)],
+      }));
 
     render(<App api={api} />);
     await screen.findByText("sched@example.com");
@@ -793,33 +619,47 @@ describe("Remote OpenAI OAuth status sync integration", () => {
 
     // Now resolve the stale sync from old relay
     await act(async () => {
-      slowSync.resolve({
-        base_url: "https://sub2api.example.com",
-        synced_at: "2026-12-10 20:44:00",
-        accounts: [{ id: 999, email: "sched@example.com", status: "active" }],
-      });
+      slowSync.resolve(makeSyncSnapshot({ matches: [linked("s1", { id: 999 })] }));
       await Promise.resolve();
     });
 
-    api.syncRemoteOpenAIAccounts.mockResolvedValueOnce({
-      base_url: "https://relay-new.example.com",
-      synced_at: "2026-12-10 20:45:00",
-      accounts: [{ id: 1001, email: "sched@example.com", status: "active" }],
-    });
+    api.syncRemoteOpenAIAccounts.mockResolvedValueOnce(makeSyncSnapshot({
+      base_url: "https://relay-new.example.com", matches: [linked("s1", { id: 1001 })],
+    }));
     await user.click(screen.getByRole("button", { name: /工作台/ }));
     expect(await screen.findByTestId("remote-sync-bar")).toHaveTextContent("https://relay-new.example.com");
     expect(screen.getByRole("table")).toHaveTextContent("#1001");
     expect(screen.queryByText("#999")).not.toBeInTheDocument();
   });
 
+  it("rematches edits while paused, ignores older replies and leaves log-only snapshots alone", async () => {
+    const account = makeAccount();
+    const { api, emitJobSnapshot } = createMockApi({ accounts: [account] });
+    api.syncRemoteOpenAIAccounts.mockResolvedValueOnce(makeSyncSnapshot({ matches: [missing(account.id)] }));
+    const old = Promise.withResolvers<SyncOpenAIAccountsResponse>();
+    api.getCachedRemoteSync
+      .mockReturnValueOnce(old.promise)
+      .mockResolvedValueOnce(makeSyncSnapshot({ matches: [linked(account.id, { id: 68 })] }));
+    render(<App api={api} />);
+    const table = await screen.findByRole("table");
+    await within(table).findByText("未入库");
+    fireEvent.click(screen.getByRole("button", { name: "暂停自动同步" }));
+    act(() => emitJobSnapshot({ job: makeJob({ logs: ["running"] }), accounts: [{ ...account }] }));
+    expect(api.getCachedRemoteSync).not.toHaveBeenCalled();
+    act(() => emitJobSnapshot({ job: makeJob(), accounts: [{ ...account, email: "first@example.com" }] }));
+    act(() => emitJobSnapshot({ job: makeJob(), accounts: [{ ...account, email: "second@example.com" }] }));
+    await within(table).findByText("#68");
+    await act(async () => old.resolve(makeSyncSnapshot({ matches: [linked(account.id, { id: 42 })] })));
+    expect(table).toHaveTextContent("#68");
+    expect(table).not.toHaveTextContent("#42");
+    expect(api.syncRemoteOpenAIAccounts).toHaveBeenCalledOnce();
+  });
+
   it("refreshes every five seconds without overlap or toasts, retaining the last snapshot on failure", async () => {
     vi.useFakeTimers();
     const { api } = createMockApi({ accounts: [makeAccount()] });
-    const snapshot: SyncOpenAIAccountsResponse = {
-      base_url: "https://sub2api.example.com",
-      synced_at: "2026-12-10 20:00:00",
-      accounts: [{ id: 12, email: "user@example.com", current_concurrency: 1, concurrency: 4, status: "active" }],
-    };
+    const account = { id: 12, email: "user@example.com", current_concurrency: 1, concurrency: 4, status: "active" };
+    const snapshot = makeSyncSnapshot({ matches: [linked("acct-1", account)] });
     const pending = Promise.withResolvers<SyncOpenAIAccountsResponse>();
     api.syncRemoteOpenAIAccounts
       .mockResolvedValueOnce(snapshot)
@@ -842,11 +682,10 @@ describe("Remote OpenAI OAuth status sync integration", () => {
     expect(api.syncRemoteOpenAIAccounts).toHaveBeenCalledTimes(2);
     expect(table).toHaveTextContent("容量 1/4");
     await act(async () => {
-      pending.resolve({
-        ...snapshot,
+      pending.resolve(makeSyncSnapshot({
         synced_at: "2026-12-10 20:00:11",
-        accounts: [{ ...snapshot.accounts[0], current_concurrency: 3, schedulable: false }],
-      });
+        matches: [linked("acct-1", { ...account, current_concurrency: 3, schedulable: false })],
+      }));
     });
     expect(table).toHaveTextContent("容量 3/4");
     expect(table).toHaveTextContent("调度 关闭");

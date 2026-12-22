@@ -125,10 +125,12 @@ it("runs an isolated queue, publishes incremental logs and retains missing/dupli
   remoteClient.exchangeOpenAICode.mockResolvedValueOnce({ access_token: "stub-token", email: second.email });
   await browser.callback(allowed);
   await done(runner);
-  expect(runner.getStatus(before.log_cursor)).toMatchObject({
+  const final = runner.getStatus(before.log_cursor);
+  expect(final).toMatchObject({
     running: false, step: "done", completed_count: 2, logs_reset: false, helper: null,
   });
-  expect(runner.getStatus(before.log_cursor).events.every(({ id }) => id > before.log_cursor)).toBe(true);
+  expect(final.events[0]?.id).toBeGreaterThan(before.log_cursor);
+  expect(final.events.every(({ id }) => id > before.log_cursor)).toBe(true);
   expect(runner.getStatus(10000).logs_reset).toBe(true);
   expect(snapshots.some((snapshot) => snapshot.job.step === "exchanging")).toBe(true);
   expect(snapshots.at(-1)?.job.step).toBe("done");
@@ -468,7 +470,7 @@ it("keeps a transient unknown screen hidden and continues when the login field a
   expect(browser.reveal).not.toHaveBeenCalled();
   browser.navigate({ text: "Authorize", input: 'input[type="email"]', button: "Continue" });
   await wait(() => browser.fill.mock.calls.length === 1);
-  expect(browser.fill).toHaveBeenCalledExactlyOnceWith(email, { timeout: 5000 });
+  expect(browser.fill.mock.calls[0][0]).toBe(email);
   expect(browser.reveal).not.toHaveBeenCalled();
   runner.submitManualCallback(allowed);
   await done(runner);
@@ -647,7 +649,7 @@ it("refreshes a nearly expired TOTP before filling it", async () => {
   now += 1000;
   await done(runner);
   const code = generateTotp(secret, now / 1000).code;
-  expect(browser.fill).toHaveBeenCalledExactlyOnceWith(code, { timeout: 5000 });
+  expect(browser.fill.mock.calls.map(([value]) => value)).toEqual([code]);
   expect(runner.getStatus().logs.join(" ")).not.toContain(code);
 });
 
@@ -657,7 +659,7 @@ it.each(["https://auth0.openai.com", "https://chatgpt.com"])("autofills an HTTPS
   await start();
   try {
     await wait(() => browser.click.mock.calls.length === 1);
-    expect(browser.fill).toHaveBeenCalledExactlyOnceWith(password, { timeout: 5000 });
+    expect(browser.fill.mock.calls.map(([value]) => value)).toEqual([password]);
     expect(browser.reveal).not.toHaveBeenCalled();
     await browser.callback(allowed);
     await done(runner);

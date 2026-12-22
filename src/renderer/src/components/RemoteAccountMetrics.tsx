@@ -1,6 +1,5 @@
 import { memo, type JSX } from "react";
-import type { RemoteOpenAIAccount } from "@shared/types";
-import type { RemoteAccountHealth } from "@renderer/lib/remoteSync";
+import type { RemoteAccountHealth, RemoteAccountView } from "@shared/remoteSync";
 
 const STATUS_LABELS: Record<string, string> = {
   active: "启用",
@@ -11,7 +10,7 @@ const STATUS_LABELS: Record<string, string> = {
 };
 
 interface RemoteAccountMetricsProps {
-  account: RemoteOpenAIAccount;
+  account: RemoteAccountView;
   health: RemoteAccountHealth;
 }
 

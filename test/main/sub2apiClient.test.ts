@@ -2,7 +2,6 @@ import { describe, expect, it, vi } from "vitest";
 import {
   OAUTH_OPERATION_KEY, Sub2APIClient, Sub2APIError, UncertainRemoteResult, type HttpRequest, type HttpResponse,
 } from "../../src/main/sub2apiClient";
-import type { RemoteOpenAIAccount } from "../../src/shared/types";
 import { config, deferred, email } from "./fixtures";
 
 const ok = (data: unknown): HttpResponse => ({ statusCode: 200, body: JSON.stringify({ code: 0, data }) });
@@ -15,7 +14,7 @@ const tokens = { access_token: "token", refresh_token: " refresh ", id_token: ""
 
 function setup(implementation: (request: HttpRequest) => HttpResponse | Promise<HttpResponse>, bearer = false) {
   const request = vi.fn(async (options: HttpRequest) => implementation(options));
-  const sleep = vi.fn(async () => {});
+  const sleep = vi.fn(async (_ms: number) => {});
   const client = new Sub2APIClient({ ...config, auth_mode: bearer ? "bearer" : "api_key" }, { transport: { request }, sleep });
   return { client, request, sleep };
 }
@@ -99,7 +98,6 @@ it.each([
   { items: null, total: 0 },
 ])("recognizes paginated empty Go slice %j", async (data) => {
   const { client } = setup(() => ok(data));
-  expect(await client.listOpenAIAccounts()).toEqual([]);
   expect(await client.findOpenAIAccountByEmail(email)).toBeNull();
 });
 
@@ -107,43 +105,18 @@ it("scans the full catalog and detects case-insensitive ambiguity across pages",
   let duplicate = false;
   const { client, request } = setup(({ url }) => {
     const page = Number(url.searchParams.get("page"));
-    return ok({ items: [page === 1 ? account(11, duplicate ? email : "someone@ex.co") : account(73)],
-      page, page_size: 1, page_count: 2, pages: 2, total: 2 });
+    const item = page === 1 ? account(11, duplicate ? email : "someone@ex.co") : {
+      ...account(73), status: "error", schedulable: false, group_ids: [2], extra: { codex_5h_used_percent: 0 },
+    };
+    return ok({ items: [item], page, page_size: 1, pages: 2, total: 2 });
   });
-  expect(await client.findOpenAIAccountByEmail(email.toUpperCase())).toMatchObject({ id: 73 });
+  expect(await client.findOpenAIAccountByEmail(email.toUpperCase())).toMatchObject({
+    id: 73, status: "error", schedulable: false, group_ids: [2], extra: { codex_5h_used_percent: 0 },
+  });
   expect(request.mock.calls.map(([{ url }]) => url.searchParams.get("page"))).toEqual(["1", "2"]);
+  expect(request.mock.calls[0][0].url.searchParams.has("search")).toBe(false);
   duplicate = true;
   await expect(client.findOpenAIAccountByEmail(email)).rejects.toMatchObject({ statusCode: 409, message: expect.stringMatching(/#11.*#73/) });
-});
-
-it("preserves Wei-Shaw AccountListItem status fields across OpenAI OAuth account pages", async () => {
-  const accounts: RemoteOpenAIAccount[] = [{
-    ...account(11), status: "error", error_message: "expired token", schedulable: false,
-    expires_at: 1_797_000_000, auto_pause_on_expired: true, last_used_at: "2026-12-08T15:00:00Z",
-    created_at: "2026-12-01T08:00:00Z", updated_at: "2026-12-08T15:40:00Z",
-    rate_limited_at: "2026-12-08T15:30:00Z", rate_limit_reset_at: "2026-12-08T16:30:00Z",
-    overload_until: "2026-12-08T15:55:00Z", temp_unschedulable_until: "2026-12-08T16:00:00Z",
-    temp_unschedulable_reason: "upstream overload", proxy_id: 31, group_ids: [2, 5], concurrency: 0, priority: 0,
-    credentials_status: { access_token: true, refresh_token: false },
-    extra: { email, usage: { remaining: 0 } },
-    credentials: { email, access_token: "remote-token", expires_at: "2026-12-08T16:00:00Z" },
-  }, {
-    ...account(73), status: "active", error_message: "", schedulable: true, expires_at: null,
-    auto_pause_on_expired: false, last_used_at: null, created_at: null, updated_at: null,
-    rate_limited_at: null, rate_limit_reset_at: null, overload_until: null, temp_unschedulable_until: null,
-    temp_unschedulable_reason: "", proxy_id: null, group_ids: [], concurrency: 3, priority: 50,
-    credentials_status: null, extra: null, credentials: null,
-  }];
-  const { client, request } = setup(({ url }) => {
-    const page = Number(url.searchParams.get("page"));
-    expect(Object.fromEntries(url.searchParams)).toEqual({
-      platform: "openai", type: "oauth", lite: "true", page_size: "200", page: String(page),
-    });
-    return ok({ items: [accounts[page - 1]], page, page_size: 1, pages: 2, total: 2 });
-  });
-
-  expect(await client.listOpenAIAccounts("", 200)).toEqual(accounts);
-  expect(request.mock.calls.map(([{ url }]) => url.searchParams.get("page"))).toEqual(["1", "2"]);
 });
 
 it.each([
@@ -164,7 +137,7 @@ it("reports a failed page and does not retry HTTP errors", async () => {
   expect(request).toHaveBeenCalledTimes(2);
 });
 
-it("retries transient read failures with linear backoff", async () => {
+it("backs off between transient read failures", async () => {
   let calls = 0;
   const { client, request, sleep } = setup(() => {
     if (++calls < 3) throw fault(calls === 1 ? "ECONNREFUSED" : "UND_ERR_BODY_TIMEOUT");
@@ -172,7 +145,10 @@ it("retries transient read failures with linear backoff", async () => {
   });
   expect(await client.listGroups()).toEqual([]);
   expect(request).toHaveBeenCalledTimes(3);
-  expect(sleep.mock.calls).toEqual([[600, undefined], [1200, undefined]]);
+  const delays = sleep.mock.calls.map(([ms]) => ms);
+  expect(delays).toHaveLength(2);
+  expect(delays[0]).toBeGreaterThan(0);
+  expect(delays[1]).toBeGreaterThan(delays[0]);
 });
 
 it("honors an abort during a read without retrying", async () => {

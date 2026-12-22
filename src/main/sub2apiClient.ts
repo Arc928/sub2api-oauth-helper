@@ -2,7 +2,7 @@ import { Agent, request } from "undici";
 import { isPlainObject, normalizeBaseUrl } from "../shared/backupInspect";
 import type { AuthMode, RemoteGroup, RemoteOpenAIAccount, RemoteProxy, Sub2APIConfig } from "../shared/types";
 import { sleepAbortable } from "./abortUtils";
-import { emailKey } from "./totpUtils";
+import { emailKey, extractRemoteAccountEmails } from "../shared/accountIdentity";
 
 export const OAUTH_OPERATION_KEY = "oauth_helper_operation_id";
 type JsonObject = Record<string, unknown>;
@@ -287,20 +287,10 @@ export class Sub2APIClient {
     throw new Sub2APIError(resource + "扫描未完成（超过分页上限），请检查 Sub2API 分页。");
   }
 
-  static accountEmails(account: RemoteOpenAIAccount): Set<string> {
-    const emails = new Set<string>();
-    for (const entry of [account, account.extra, account.credentials]) {
-      if (isPlainObject(entry) && typeof entry.email === "string" && entry.email.trim()) {
-        emails.add(emailKey(entry.email.trim()));
-      }
-    }
-    return emails;
-  }
-
   static matchAccountEmail(accounts: RemoteOpenAIAccount[], email: string): RemoteOpenAIAccount | null {
-    const target = emailKey(email.trim());
+    const target = emailKey(email);
     if (!target) return null;
-    const matches = accounts.filter((account) => this.accountEmails(account).has(target));
+    const matches = accounts.filter((account) => extractRemoteAccountEmails(account).has(target));
     if (matches.length > 1) {
       const candidates = matches.map((item) => "#" + item.id + " " + (item.name || "未命名")).join("、");
       throw new Sub2APIError("邮箱 " + email + " 匹配多个 OpenAI OAuth 账号：" + candidates + "。请指定目标账号 ID。", 409);

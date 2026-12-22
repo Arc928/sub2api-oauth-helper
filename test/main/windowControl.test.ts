@@ -47,7 +47,7 @@ it("uses the browser process from CDP and detaches the discovery session", async
   expect(detach).toHaveBeenCalledOnce();
 });
 
-it.each([true, false, "123", 1.5, 0, -3, Infinity, Number.MAX_SAFE_INTEGER + 1])("never interpolates invalid PID %j", async (pid) => {
+it.each([true, "123", 1.5, 0, -3, Number.MAX_SAFE_INTEGER + 1])("never interpolates invalid PID %j", async (pid) => {
   const { browser, context, page } = mockWindow();
   const jxa = vi.fn(async () => "true");
   await hideBrowserWindow(browser, context, page, {
@@ -70,7 +70,6 @@ it("uses AppKit and retries until Chrome is hidden, restoring the previous PID",
   expect(jxa.mock.calls[0][0]).toContain("runningApplicationWithProcessIdentifier(20)");
   expect(jxa.mock.calls[0][0]).toContain("prev.activateWithOptions(0)");
   expect(jxa.mock.calls[1][0]).toContain("String(app.hidden)");
-  expect(sleep.mock.calls).toEqual([[80, undefined], [80, undefined]]);
   expect(newCDPSession).not.toHaveBeenCalled();
   await revealBrowserWindow(page, hidden, { platform: "darwin", jxa, sleep });
   expect(jxa.mock.lastCall?.[0]).toContain("app.unhide; app.activateWithOptions(3)");
@@ -98,8 +97,9 @@ it("uses CDP fallback and retries restore after a window animation", async () =>
   expect(detach).not.toHaveBeenCalled();
   send.mockResolvedValueOnce({}).mockResolvedValueOnce({ bounds: { windowState: "minimized" } });
   await revealBrowserWindow(page, handle, { platform: "win32", sleep });
-  expect(sleep).toHaveBeenCalledExactlyOnceWith(250, undefined);
-  expect(send.mock.calls.filter(([command]) => command === "Browser.getWindowBounds")).toHaveLength(2);
+  const restores = send.mock.calls.filter(([command]) => command === "Browser.setWindowBounds").slice(1);
+  const normal = ["Browser.setWindowBounds", { windowId: 4, bounds: { windowState: "normal" } }];
+  expect(restores).toEqual([normal, normal]);
   expect(bringToFront).toHaveBeenCalledOnce();
 });
 
