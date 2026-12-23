@@ -8,15 +8,15 @@ import type { ShowToast } from "./useToasts";
 
 const REMOTE_SYNC_INTERVAL_MS = 5000;
 const idle: RemoteSyncSessionState = {
-  status: "idle", baseUrl: "", syncedAt: null, computation: null, error: "", stale: false,
+  status: "idle", baseUrl: "", syncedAt: null, manualSyncRevision: 0, computation: null, error: "", stale: false,
 };
 
-function presentation({ base_url, synced_at, report }: SyncOpenAIAccountsResponse) {
+function presentation({ base_url, synced_at, accounts, report }: SyncOpenAIAccountsResponse) {
   const { matches, remoteOnly, summary } = report;
   return {
     baseUrl: base_url,
     syncedAt: synced_at,
-    computation: { byEntryId: new Map(matches.map((match) => [match.entryId, match])), remoteOnly, summary },
+    computation: { accounts, byEntryId: new Map(matches.map((match) => [match.entryId, match])), remoteOnly, summary },
   };
 }
 
@@ -104,7 +104,10 @@ export function useRemoteSync({ api, active, storageBlocked, savedConfig, showTo
         clearRemoteSync();
         return;
       }
-      update({ ...presentation(snapshot), status: "ready", stale: false, error: "" });
+      update({
+        ...presentation(snapshot), status: "ready", stale: false, error: "",
+        manualSyncRevision: trigger === "manual" ? id : current.current.manualSyncRevision,
+      });
       if (revision !== queueRevision.current) void rematch();
       if (trigger !== "tested") onSynced(snapshot, savedSig);
       if (trigger === "manual") showToast(`已同步中转站 ${snapshot.accounts.length} 个 OpenAI OAuth 账号`, "ok");

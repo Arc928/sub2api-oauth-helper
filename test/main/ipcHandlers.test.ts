@@ -2,12 +2,13 @@ import * as fs from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { IPC_CHANNELS as channel, type OAuthHelperApi } from "../../src/shared/ipc";
+import { MAX_CHECK_CONCURRENCY } from "../../src/shared/intelligenceCheck";
 import type { IpcResult, RemoteOpenAIAccount } from "../../src/shared/types";
 import { ConflictError, ValueError } from "../../src/main/errors";
 import { createServiceHandlers, mapIpcError, registerIpcHandlers } from "../../src/main/ipcHandlers";
 import { OAuthJobManager } from "../../src/main/oauthRunner";
 import { StateStore, StorageError } from "../../src/main/storage";
-import { Sub2APIError } from "../../src/main/sub2apiClient";
+import { Sub2APIClient, Sub2APIError } from "../../src/main/sub2apiClient";
 import { config, deferred, email, result, secret, useTempFiles } from "./fixtures";
 
 const electron = vi.hoisted(() => ({
@@ -159,7 +160,10 @@ it("syncs complete remote OpenAI OAuth account status using saved config without
   const snapshot = unwrap(await handlers[channel.SUB2API_SYNC_OPENAI_ACCOUNTS]());
   expect(snapshot).toMatchObject({
     base_url: config.base_url, synced_at: "2026-12-08 23:52:04",
-    accounts: [{ id: 73, email, status: "error", current_concurrency: 2, concurrency: 3, priority: 0 }],
+    accounts: [{
+      id: 73, email, status: "error", current_concurrency: 2, concurrency: 3, priority: 0,
+      groupMemberships: [{ id: 2, label: "生产 #2" }, { id: 5, label: "#5" }], healthCategory: "error", planType: "plus",
+    }],
     report: {
       matches: [{
         entryId: entry.id, category: "error", remoteAccountId: 73, detail: "token expired",
@@ -210,6 +214,173 @@ it("rematches the current queue offline and only adopts a tested relay after sav
   unwrap(await handlers[channel.CONFIG_UPDATE]({ ...draft, auth_mode: "bearer" }));
   expect(await cached()).toBeNull();
   expect(listOpenAIAccounts).toHaveBeenCalledTimes(2);
+});
+
+it("limits intelligence checks to the saved relay and prevents prompt or account substitution", async () => {
+  const { handlers, store } = await setup({
+    clientFactory: () => ({
+      listOpenAIAccounts: async () => [{ id: 73, email }], listGroups: async () => [], listProxies: async () => [],
+    }),
+  });
+  await store.updateConfig(config);
+  const check = handlers[channel.CHECK_RUN];
+  const request = { account_id: 73, check_identity: "not-synced", model: "gpt-5.4", reasoning_effort: "high" };
+  for (const override of [
+    { account_id: -1 }, { check_identity: undefined }, { check_identity: "" }, { model: "" },
+    { reasoning_effort: "other" }, { prompt: "override" },
+  ]) {
+    expect(await check({ ...request, ...override })).toMatchObject(failure(400));
+  }
+  unwrap(await handlers[channel.SUB2API_TEST]({ api_key: "draft", resources: ["openai_accounts"] }));
+  expect(await check(request)).toMatchObject(failure(409));
+  unwrap(await handlers[channel.SUB2API_SYNC_OPENAI_ACCOUNTS]());
+  expect(await check({ ...request, account_id: 74 })).toMatchObject(failure(409));
+  expect(await handlers[channel.CHECK_MODELS]({ account_id: 74, check_identity: "wrong" })).toMatchObject(failure(409));
+  unwrap(await handlers[channel.CONFIG_UPDATE]({ ...config, base_url: "https://new.example" }));
+  expect(await check(request)).toMatchObject(failure(409));
+});
+
+it("rejects stale queued checks and model lookups after account replacement or a tested relay switch", async () => {
+  let current = { id: 73, email, name: "account" };
+  const { handlers, store } = await setup({
+    clientFactory: () => ({
+      listOpenAIAccounts: async () => [current], listGroups: async () => [], listProxies: async () => [],
+    }),
+  });
+  await store.updateConfig(config);
+  const sync = async () => unwrap(await handlers[channel.SUB2API_SYNC_OPENAI_ACCOUNTS]()).accounts[0];
+  const original = await sync();
+  const target = { account_id: 73, check_identity: original.checkIdentity };
+  const request = { ...target, model: "gpt-5.4", reasoning_effort: "high" };
+  const session = vi.spyOn(Sub2APIClient.prototype, "getCheckSession").mockRejectedValue(new Error("unexpected export"));
+  const models = vi.spyOn(Sub2APIClient.prototype, "listCheckModels").mockResolvedValue(["gpt-5.4"]);
+  try {
+    await sync();
+    expect(unwrap(await handlers[channel.CHECK_MODELS](target))).toEqual(["gpt-5.4"]);
+    current = { ...current, email: "new-owner@example.com" };
+    await sync();
+    expect(await handlers[channel.CHECK_RUN](request)).toMatchObject(failure(409));
+    expect(await handlers[channel.CHECK_MODELS](target)).toMatchObject(failure(409));
+    current = { ...current, email };
+    const other = { ...config, base_url: "https://another.example" };
+    unwrap(await handlers[channel.SUB2API_TEST]({ base_url: other.base_url, resources: ["openai_accounts"] }));
+    unwrap(await handlers[channel.CONFIG_UPDATE](other));
+    expect(await handlers[channel.CHECK_RUN](request)).toMatchObject(failure(409));
+    expect(await handlers[channel.CHECK_MODELS](target)).toMatchObject(failure(409));
+    expect(session).not.toHaveBeenCalled();
+    expect(models).toHaveBeenCalledOnce();
+  } finally {
+    session.mockRestore();
+    models.mockRestore();
+  }
+});
+
+it("blocks credential shadows and contradictory identities before discovery or export", async () => {
+  const { handlers, store } = await setup({
+    clientFactory: () => ({
+      listOpenAIAccounts: async () => [
+        { id: 73, parent_account_id: 2, quota_dimension: "spark" },
+        { id: 74, extra: { email }, credentials: { email: "other@example.com" } },
+      ], listGroups: async () => [], listProxies: async () => [],
+    }),
+  });
+  await store.updateConfig(config);
+  const { accounts } = unwrap(await handlers[channel.SUB2API_SYNC_OPENAI_ACCOUNTS]());
+  const models = vi.spyOn(Sub2APIClient.prototype, "listCheckModels").mockResolvedValue([]);
+  const session = vi.spyOn(Sub2APIClient.prototype, "getCheckSession").mockRejectedValue(new Error("unexpected export"));
+  try {
+    for (const account of accounts) {
+      expect(account.checkUnavailableReason).toBeTruthy();
+      const target = { account_id: account.id, check_identity: account.checkIdentity ?? "ineligible" };
+      expect(await handlers[channel.CHECK_MODELS](target)).toMatchObject(failure(409));
+      expect(await handlers[channel.CHECK_RUN]({ ...target, model: "gpt-5.4", reasoning_effort: "high" })).toMatchObject(failure(409));
+    }
+    expect(session).not.toHaveBeenCalled();
+    expect(models).not.toHaveBeenCalled();
+  } finally {
+    models.mockRestore();
+    session.mockRestore();
+  }
+});
+
+it("prevents duplicate detection and cancels the outstanding request without holding the store lock", async () => {
+  const { store, handlers } = await setup({
+    clientFactory: () => ({
+      listOpenAIAccounts: async () => [{ id: 73, email }], listGroups: async () => [], listProxies: async () => [],
+    }),
+  });
+  await store.updateConfig(config);
+  const { accounts } = unwrap(await handlers[channel.SUB2API_SYNC_OPENAI_ACCOUNTS]());
+  const started = deferred<void>();
+  const session = vi.spyOn(Sub2APIClient.prototype, "getCheckSession").mockImplementation((_, signal) => {
+    const { promise, reject } = deferred<never>();
+    signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    started.resolve();
+    return promise;
+  });
+  try {
+    const request = { account_id: 73, check_identity: accounts[0].checkIdentity, model: "gpt-5.4", reasoning_effort: "high" };
+    const pending = handlers[channel.CHECK_RUN](request);
+    await started.promise;
+    expect(await handlers[channel.CHECK_RUN](request)).toMatchObject(failure(409));
+    expect(unwrap(await handlers[channel.STATE_GET]()).job.running).toBe(false);
+    unwrap(await handlers[channel.CHECK_CANCEL]());
+    expect(await pending).toEqual(ok(null));
+    expect(session).toHaveBeenCalledOnce();
+  } finally {
+    session.mockRestore();
+  }
+});
+
+it.each(["cancel", "change relay", "renderer lost", "restore config"])(
+  "bounds parallel checks, reuses freed slots and aborts every active request on %s", async (action) => {
+  const accounts = Array.from({ length: MAX_CHECK_CONCURRENCY + 1 }, (_, i) => ({ id: i + 1, email: `${i}@example.com` }));
+  const owner = new AbortController();
+  const { store, handlers } = await setup({
+    rendererSignal: () => owner.signal,
+    clientFactory: () => ({
+      listOpenAIAccounts: async () => accounts, listGroups: async () => [], listProxies: async () => [],
+    }),
+  });
+  await store.updateConfig(config);
+  const snapshot = unwrap(await handlers[channel.SUB2API_SYNC_OPENAI_ACCOUNTS]());
+  const gates = accounts.map(() => deferred<never>());
+  const session = vi.spyOn(Sub2APIClient.prototype, "getCheckSession").mockImplementation(({ id }, signal) => {
+    const gate = gates[id - 1];
+    signal.addEventListener("abort", () => gate.reject(signal.reason), { once: true });
+    return gate.promise;
+  });
+  const check = (account_id: number) => handlers[channel.CHECK_RUN]({
+    account_id, check_identity: snapshot.accounts[account_id - 1].checkIdentity, model: "gpt-5.4", reasoning_effort: "high",
+  });
+  try {
+    const requests = accounts.slice(0, MAX_CHECK_CONCURRENCY).map(({ id }) => check(id));
+    await vi.waitFor(() => expect(session).toHaveBeenCalledTimes(MAX_CHECK_CONCURRENCY));
+    expect(await check(accounts.length)).toMatchObject(failure(409));
+    gates[0].reject(new Sub2APIError("账号授权失败", 401));
+    expect(await requests[0]).toMatchObject(failure(401));
+    requests[0] = check(accounts.length);
+    await vi.waitFor(() => expect(session).toHaveBeenCalledTimes(accounts.length));
+    if (action === "cancel") unwrap(await handlers[channel.CHECK_CANCEL]());
+    else if (action === "renderer lost") owner.abort();
+    else if (action === "restore config") {
+      const backup = {
+        config: { ...config, base_url: "https://new.example" },
+        accounts: [{ id: "imported", email, password: "local-only" }],
+      };
+      unwrap(await handlers[channel.STORAGE_IMPORT]({ backup, preview: false, restore_config: false }));
+      expect(store.getConfig()).toEqual(config);
+      expect(store.listAccounts()[0].email).toBe(email);
+      expect(unwrap(await handlers[channel.SUB2API_CACHED_SYNC]())?.accounts).toEqual(snapshot.accounts);
+      expect(session.mock.calls.slice(1).every(([, signal]) => !signal.aborted)).toBe(true);
+      unwrap(await handlers[channel.STORAGE_IMPORT]({ backup, preview: false, restore_config: true }));
+      expect(unwrap(await handlers[channel.SUB2API_CACHED_SYNC]())).toBeNull();
+    } else unwrap(await handlers[channel.CONFIG_UPDATE]({ ...config, base_url: "https://new.example" }));
+    expect(await Promise.all(requests)).toEqual(Array(MAX_CHECK_CONCURRENCY).fill(ok(null)));
+  } finally {
+    unwrap(await handlers[channel.CHECK_CANCEL]());
+    session.mockRestore();
+  }
 });
 
 it("does not replace a newer tested catalog when an earlier sync finishes late", async () => {

@@ -16,6 +16,7 @@ const rendererFileUrl = pathToFileURL(rendererFile).href;
 let win: BrowserWindow | null = null;
 let runner: OAuthJobManager | null = null;
 let quitting = false;
+let rendererLifetime = new AbortController();
 
 function isRendererUrl(raw: string): boolean {
   if (!URL.canParse(raw)) return false;
@@ -44,8 +45,22 @@ function createWindow(): void {
     },
   });
   win = window;
+  // A navigation within the same document keeps the review UI alive. A reload,
+  // renderer crash or closed window loses the only consumer of these requests.
+  const endDocument = () => {
+    if (win !== window) return;
+    rendererLifetime.abort();
+    rendererLifetime = new AbortController();
+  };
+  window.webContents.on("did-start-navigation", ({ isMainFrame, isSameDocument }) => {
+    if (isMainFrame && !isSameDocument) endDocument();
+  });
+  window.webContents.on("render-process-gone", endDocument);
   window.once("ready-to-show", () => { if (!quitting) window.show(); });
-  window.once("closed", () => { if (win === window) win = null; });
+  window.once("closed", () => {
+    endDocument();
+    if (win === window) win = null;
+  });
   window.webContents.on("will-navigate", (event, url) => { if (!isRendererUrl(url)) event.preventDefault(); });
   window.webContents.on("will-redirect", (event, url) => { if (!isRendererUrl(url)) event.preventDefault(); });
   window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
@@ -69,6 +84,7 @@ async function initialize(): Promise<void> {
   });
   registerIpcHandlers(ipcMain, createServiceHandlers({
     store, runner, version: app.getVersion(), clipboard, shell,
+    rendererSignal: () => rendererLifetime.signal,
     dialog: {
       showOpenDialog(options) { return win ? dialog.showOpenDialog(win, options) : dialog.showOpenDialog(options); },
       showSaveDialog(options) { return win ? dialog.showSaveDialog(win, options) : dialog.showSaveDialog(options); },
@@ -100,6 +116,7 @@ if (!app.requestSingleInstanceLock()) {
     event.preventDefault();
     if (quitting) return;
     quitting = true;
+    rendererLifetime.abort();
     void (async () => {
       try {
         await runner?.shutdown(10_000);

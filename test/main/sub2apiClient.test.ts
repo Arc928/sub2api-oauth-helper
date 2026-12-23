@@ -1,7 +1,10 @@
+import { getGlobalDispatcher, MockAgent, setGlobalDispatcher } from "undici";
 import { describe, expect, it, vi } from "vitest";
 import {
   OAUTH_OPERATION_KEY, Sub2APIClient, Sub2APIError, UncertainRemoteResult, type HttpRequest, type HttpResponse,
 } from "../../src/main/sub2apiClient";
+import { runIntelligenceCheck } from "../../src/main/intelligenceCheck";
+import { RemoteCatalog } from "../../src/main/remoteSync";
 import { config, deferred, email } from "./fixtures";
 
 const ok = (data: unknown): HttpResponse => ({ statusCode: 200, body: JSON.stringify({ code: 0, data }) });
@@ -78,6 +81,162 @@ it("calls each admin API with normalized parameters and expected authorization",
   expect(await client.createAccountFromOAuth({ sessionId: "session", code: "c", state: "s", name: " new " })).toEqual(account(8));
   expect(await client.deleteOpenAIAccount(7)).toBe(true);
   expect(request.mock.calls.every(([call]) => call.headers.Authorization === "Bearer test-admin")).toBe(true);
+});
+
+it("lists distinct text models for the specified account without exporting credentials", async () => {
+  const { client, request } = setup(() => ok([
+    { id: "gpt-5.4" }, { id: "gpt-image-2" }, { id: "gpt-5.4" }, "gpt-5.5", { id: "bad model" },
+  ]));
+  expect(await client.listCheckModels({ id: 73 }, new AbortController().signal)).toEqual(["gpt-5.4", "gpt-5.5"]);
+  expect(request.mock.calls.map(([req]) => req.url.pathname)).toEqual(["/api/v1/admin/accounts/73/models"]);
+});
+
+describe("direct Codex model discovery", () => {
+  const signal = new AbortController().signal;
+
+  it("offers only native text targets of exact published aliases, in discovery order, without exporting", async () => {
+    const mapping = {
+      balanced: "gpt-5.4", "gpt-5.4": "gpt-5.5", duplicate: "gpt-5.4", image: "gpt-image-2",
+      "gpt-image-alias": "gpt-5.3-codex", unknown: "other-public-name", malformed: "bad model",
+      "gpt-*": "gpt-5.4", broad: "gpt-*", absent: "gpt-6.1-terra", nested: { secret: "value" },
+    };
+    const selected = new RemoteCatalog([{ id: 73, credentials: { model_mapping: mapping } }], 0).getAccount(73)!;
+    const { client, request } = setup(() => ok([
+      "balanced", "duplicate", { id: "gpt-5.4" }, { id: "image" }, "gpt-image-alias", "unknown", "malformed",
+      "gpt-*", "gpt-6.2-astra", "broad", "nested", "unmapped", null,
+    ]));
+    expect(await client.listCheckModels(selected, signal)).toEqual(["gpt-5.4", "gpt-5.5", "gpt-5.3-codex"]);
+    expect(request.mock.calls.map(([req]) => req.url.pathname)).toEqual(["/api/v1/admin/accounts/73/models"]);
+  });
+
+  it("does not infer native IDs from wildcard-only mappings or prevent a later manual check", async () => {
+    const selected = new RemoteCatalog([{ ...account(73), credentials: { email, model_mapping: { "*": "gpt-5.5" } } }], 0)
+      .getAccount(73)!;
+    const { client, request } = setup(({ url }) => url.pathname.endsWith("/models") ? ok(["*", "gpt-5.4", "custom"]) :
+      ok({ accounts: [{ ...account(73), credentials: tokens }] }));
+    expect(await client.listCheckModels(selected, signal)).toEqual([]);
+    expect(request).toHaveBeenCalledOnce();
+    const previous = getGlobalDispatcher();
+    const agent = new MockAgent();
+    agent.disableNetConnect();
+    setGlobalDispatcher(agent);
+    try {
+      const model = "gpt-next-native";
+      agent.get("https://chatgpt.com").intercept({
+        path: "/backend-api/codex/responses", method: "POST", body: (body) => JSON.parse(body).model === model,
+      }).reply(200, { output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "answer" }] }] });
+      const result = await runIntelligenceCheck(client, selected, {
+        account_id: selected.id, check_identity: selected.checkIdentity!, model, reasoning_effort: "high",
+      }, signal);
+      expect(result.text).toBe("answer");
+    } finally {
+      setGlobalDispatcher(previous);
+      await agent.close();
+    }
+  });
+
+  it.each([
+    { openai_passthrough: true }, { openai_oauth_passthrough: true },
+    { openai_passthrough: true, openai_passthrough_model_filter: true },
+  ])("ignores stale account mappings in passthrough mode: %j", async (extra) => {
+    const selected = new RemoteCatalog([{ id: 73, credentials: { model_mapping: { "gpt-5.4": "gpt-5.5" } }, extra }], 0)
+      .getAccount(73)!;
+    const { client } = setup(() => ok(["gpt-5.4"]));
+    expect(await client.listCheckModels(selected, signal)).toEqual(["gpt-5.4"]);
+  });
+
+  it("expands default relay shorthands, drops ambiguous aliases and keeps native models with empty mappings", async () => {
+    const selected = new RemoteCatalog([{ id: 73, credentials: { model_mapping: {} } }], 0).getAccount(73)!;
+    const { client } = setup(() => ok([
+      "gpt-6", "gpt-6-astra", "gpt-5.6", "gpt-5.6-sol", "gpt-6.2-sol", "o4-mini", "codex-auto-review",
+      "best", "gpt-custom", "gpt-5.4-fast", "claude-sonnet", "gpt-image-1", "*", "gpt-*", "",
+    ]));
+    expect(await client.listCheckModels(selected, signal)).toEqual([
+      "gpt-6-astra", "gpt-5.6-sol", "gpt-6.2-sol", "o4-mini", "codex-auto-review",
+    ]);
+  });
+});
+
+describe("check session validation", () => {
+  const signal = new AbortController().signal;
+  const workspace = { chatgpt_account_id: "workspace", chatgpt_user_id: "user", organization_id: "org" };
+  const selected = new RemoteCatalog([{ ...account(73), credentials: { email, ...workspace } }], 0).getAccount(73)!;
+  const exported = { name: "Custom", platform: "openai", type: "oauth", credentials: { ...tokens, ...workspace } };
+
+  it("accepts an ID-less export with matching workspace and equivalent emails and returns only the required session", async () => {
+    const { client, request } = setup(() => ok({ accounts: [{ ...exported, extra: { email: ` ${email.toUpperCase()} ` } }] }));
+    await expect(client.getCheckSession(selected, signal)).resolves.toEqual({ accessToken: "token", chatgptAccountId: "workspace" });
+    expect(request.mock.calls[0][0].url.search).toBe("?ids=73&include_proxies=false");
+  });
+
+  it.each(["chatgpt_account_id", "chatgpt_user_id", "organization_id"])("requires the known %s on export", async (key) => {
+    for (const value of ["different", undefined, " "]) {
+      const { client } = setup(() => ok({ accounts: [{ ...exported, credentials: { ...exported.credentials, [key]: value } }] }));
+      await expect(client.getCheckSession(selected, signal)).rejects.toThrow(/工作区.*不符或缺失/);
+    }
+  });
+
+  it("does not substitute a stale extra workspace for an absent credential identity", async () => {
+    const row = { ...exported, extra: workspace, credentials: tokens };
+    const { client } = setup(() => ok({ accounts: [row] }));
+    await expect(client.getCheckSession(selected, signal)).rejects.toThrow(/工作区.*缺失/);
+  });
+
+  it.each([
+    { ...exported, extra: { email }, credentials: { ...exported.credentials, email: "not-owner@example.com" } },
+    { ...exported, email: "other@example.com" },
+    { ...exported, credentials: { ...exported.credentials, email: undefined } },
+    { ...exported, extra: { chatgpt_user_id: "other-user" } },
+    { ...exported, name: "Other" },
+  ])("rejects contradictory or missing identity even when a token is present: %#", async (row) => {
+    const { client } = setup(() => ok({ accounts: [row] }));
+    await expect(client.getCheckSession(selected, signal)).rejects.toThrow(/唯一匹配|冲突/);
+  });
+
+  it.each([
+    { accounts: [], skipped_shadows: 1 }, { accounts: [exported], skipped_shadows: 1 },
+    { accounts: [{ ...exported, parent_account_id: 1 }] }, { accounts: [{ ...exported, quota_dimension: "spark" }] },
+  ])("explains skipped or unexpectedly returned Spark shadows: %#", async (data) => {
+    const { client } = setup(() => ok(data));
+    await expect(client.getCheckSession(selected, signal)).rejects.toThrow(/Spark.*主账号/);
+  });
+
+  it("rejects ineligible catalog rows before requesting either models or credentials", async () => {
+    const { client, request } = setup(() => ok([]));
+    const catalog = new RemoteCatalog([
+      { id: 1, parent_account_id: 2 }, { id: 2, extra: { email }, credentials: { email: "different@example.com" } },
+    ], 0);
+    for (const id of [1, 2]) {
+      const entry = catalog.getAccount(id)!;
+      await expect(client.listCheckModels(entry, signal)).rejects.toThrow(/Spark|冲突/);
+      await expect(client.getCheckSession(entry, signal)).rejects.toThrow(/Spark|冲突/);
+    }
+    expect(request).not.toHaveBeenCalled();
+  });
+});
+
+it.each([
+  { accounts: [] }, { accounts: [account(73), account(74)] }, { accounts: [account(74)] },
+  { accounts: [account(73, "other@example.com")] }, { accounts: [{ ...account(73), type: "apikey" }] },
+  { accounts: [{ ...account(73), platform: "other" }] },
+])("refuses a missing, ambiguous or mismatched single-account export: %j", async (data) => {
+  const { client } = setup(() => ok(data));
+  await expect(client.getCheckSession({ id: 73, email }, new AbortController().signal)).rejects.toThrow(/唯一匹配/);
+});
+
+it("never exposes credential export details or retries an unauthorized read", async () => {
+  const { client, request } = setup(() => ({ statusCode: 403, body: '{"detail":"sensitive account data"}' }));
+  const session = client.getCheckSession({ id: 73, email }, new AbortController().signal);
+  await expect(session).rejects.toMatchObject({ statusCode: 403, message: expect.stringContaining("二次验证") });
+  await expect(session).rejects.not.toThrow(/sensitive/);
+  expect(request).toHaveBeenCalledOnce();
+});
+
+it("does not request credentials over a plaintext remote connection", async () => {
+  const request = vi.fn();
+  const client = new Sub2APIClient({ ...config, base_url: "http://relay.example" }, { transport: { request } });
+  await expect(client.getCheckSession({ id: 73 }, new AbortController().signal)).rejects.toThrow(/HTTPS/);
+  expect(request).not.toHaveBeenCalled();
 });
 
 it.each([404, 405])("falls back from /all on HTTP %s", async (statusCode) => {

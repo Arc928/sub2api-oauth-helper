@@ -4,6 +4,7 @@ import type { ExportScope, RecoverAction, SerializedAccount, StorageStatus } fro
 import { copyToClipboard, getErrorMessage, getRuntimeApi } from "@renderer/api/client";
 import { useAccountQueue } from "@renderer/hooks/useAccountQueue";
 import { useConnection } from "@renderer/hooks/useConnection";
+import { useDegradedTags } from "@renderer/hooks/useDegradedTags";
 import { useJobActions } from "@renderer/hooks/useJobActions";
 import { useJobState } from "@renderer/hooks/useJobState";
 import { useToasts } from "@renderer/hooks/useToasts";
@@ -14,6 +15,7 @@ import { BackupView } from "@renderer/components/BackupView";
 import { DeleteBannedDialog } from "@renderer/components/DeleteBannedDialog";
 import { DesktopRuntimeNotice } from "@renderer/components/DesktopRuntimeNotice";
 import { EditAccountModal } from "@renderer/components/EditAccountModal";
+import { IntelligenceCheckView } from "@renderer/components/IntelligenceCheckView";
 import { RemoteOnlyAccountsDialog } from "@renderer/components/RemoteOnlyAccountsDialog";
 import { ResolveResultDialog } from "@renderer/components/ResolveResultDialog";
 import { SettingsView } from "@renderer/components/SettingsView";
@@ -71,6 +73,7 @@ function DesktopWorkbenchApp({ api, initialView }: DesktopWorkbenchAppProps): JS
     remoteSync, remoteFilter, setRemoteFilter, remoteOnlyDialogOpen, setRemoteOnlyDialogOpen,
     autoSyncEnabled, canSync, setAutoSyncEnabled, clearRemoteSync, markRemoteSyncStale, onAccountsChanged,
   } = remote;
+  const degradedTags = useDegradedTags(remoteSync.baseUrl, showToast);
   const state = useJobState({
     api, showToast, markRemoteSyncStale, onAccountsChanged, hydrateConfig, setConfigMsg, setStorage, setSelectedIds,
   });
@@ -230,6 +233,7 @@ function DesktopWorkbenchApp({ api, initialView }: DesktopWorkbenchAppProps): JS
               elapsedSeconds={elapsedSeconds}
               searchQuery={searchQuery}
               remoteSync={remoteSync}
+              degradedIds={degradedTags.ids}
               remoteFilter={remoteFilter}
               {...queue}
               {...controls}
@@ -258,6 +262,23 @@ function DesktopWorkbenchApp({ api, initialView }: DesktopWorkbenchAppProps): JS
               onCreateAccount={handleCreateAccount}
               onPreviewBatch={(payload) => api.previewBatchAccounts(payload)}
               onBatchCreate={handleBatchCreate}
+            />
+          )}
+
+          {(activeView === "check" || remoteSync.computation) && (
+            <IntelligenceCheckView
+              key={remoteSync.baseUrl}
+              active={activeView === "check"}
+              remoteSync={remoteSync}
+              tags={degradedTags}
+              canSync={canSync}
+              autoSyncEnabled={autoSyncEnabled}
+              onSync={remote.load}
+              onOpenSettings={() => setActiveView("settings")}
+              onLoadModels={api.listCheckModels}
+              onRun={api.runIntelligenceCheck}
+              onCancel={api.cancelIntelligenceCheck}
+              onCopyText={handleCopyText}
             />
           )}
 
@@ -331,6 +352,7 @@ function DesktopWorkbenchApp({ api, initialView }: DesktopWorkbenchAppProps): JS
         baseUrl={remoteSync.baseUrl}
         syncedAt={remoteSync.syncedAt}
         items={remoteSync.computation?.remoteOnly ?? []}
+        degradedIds={degradedTags.ids}
         onClose={() => setRemoteOnlyDialogOpen(false)}
         onCopyText={(text, label) => void handleCopyText(text, label)}
       />

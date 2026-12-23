@@ -46,6 +46,9 @@ const api: OAuthHelperApi = {
   testSub2APIConnection: (payload) => invoke(IPC_CHANNELS.SUB2API_TEST, payload ?? {}),
   syncRemoteOpenAIAccounts: () => invoke(IPC_CHANNELS.SUB2API_SYNC_OPENAI_ACCOUNTS),
   getCachedRemoteSync: () => invoke(IPC_CHANNELS.SUB2API_CACHED_SYNC),
+  listCheckModels: (target) => invoke(IPC_CHANNELS.CHECK_MODELS, target),
+  runIntelligenceCheck: (payload) => invoke(IPC_CHANNELS.CHECK_RUN, payload),
+  cancelIntelligenceCheck: () => invoke(IPC_CHANNELS.CHECK_CANCEL),
 
   createAccount: (payload) => invoke(IPC_CHANNELS.ACCOUNTS_CREATE, payload),
   previewBatchAccounts: (payload) => invoke(IPC_CHANNELS.ACCOUNTS_BATCH_PREVIEW, payload),

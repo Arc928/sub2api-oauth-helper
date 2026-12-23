@@ -24,6 +24,7 @@ export interface WorkbenchViewProps {
   elapsedSeconds: number;
   searchQuery: string;
   remoteSync: RemoteSyncSessionState;
+  degradedIds: ReadonlySet<number>;
   remoteFilter: RemoteStatusFilter;
   selectedIds: ReadonlySet<string>;
   reconcileMessages: ReadonlyMap<string, string>;
@@ -148,6 +149,7 @@ export function WorkbenchView(props: WorkbenchViewProps): JSX.Element {
           elapsedSeconds={props.elapsedSeconds}
           searchQuery={props.searchQuery}
           remoteSync={props.remoteSync}
+          degradedIds={props.degradedIds}
           remoteFilter={props.remoteFilter}
           selectedIds={props.selectedIds}
           reconcileMessages={props.reconcileMessages}

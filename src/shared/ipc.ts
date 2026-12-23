@@ -1,3 +1,4 @@
+import type { IntelligenceCheckRequest, IntelligenceCheckResult, IntelligenceCheckTarget } from "./intelligenceCheck";
 import type {
   AccountCreateRequest,
   AccountUpdateRequest,
@@ -49,6 +50,9 @@ export const IPC_CHANNELS = {
   SUB2API_TEST: "sub2api:test",
   SUB2API_SYNC_OPENAI_ACCOUNTS: "sub2api:syncOpenAIAccounts",
   SUB2API_CACHED_SYNC: "sub2api:cachedSync",
+  CHECK_MODELS: "intelligenceCheck:models",
+  CHECK_RUN: "intelligenceCheck:run",
+  CHECK_CANCEL: "intelligenceCheck:cancel",
   ACCOUNTS_CREATE: "accounts:create",
   ACCOUNTS_BATCH_PREVIEW: "accounts:batchPreview",
   ACCOUNTS_BATCH_CREATE: "accounts:batchCreate",
@@ -91,6 +95,9 @@ export interface OAuthHelperApi {
   testSub2APIConnection(payload?: TestConnectionRequest): Promise<TestConnectionResponse>;
   syncRemoteOpenAIAccounts(): Promise<SyncOpenAIAccountsResponse>;
   getCachedRemoteSync(): Promise<SyncOpenAIAccountsResponse | null>;
+  listCheckModels(target: IntelligenceCheckTarget): Promise<string[]>;
+  runIntelligenceCheck(payload: IntelligenceCheckRequest): Promise<IntelligenceCheckResult | null>;
+  cancelIntelligenceCheck(): Promise<{ ok: true }>;
 
   createAccount(payload: AccountCreateRequest): Promise<{ account: SerializedAccount }>;
   previewBatchAccounts(payload: BatchImportRequest): Promise<BatchPreviewResponse>;

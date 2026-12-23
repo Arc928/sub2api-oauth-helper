@@ -91,6 +91,94 @@ function local(id: string, fields: Partial<AccountIdentity> = {}): AccountIdenti
   return { id, email: `${id}@example.com`, target_account_id: null, last_sub2api_account_id: null, ...fields };
 }
 
+it("projects deduplicated group IDs and safe labels for all accounts, including conflicts and ungrouped rows", () => {
+  const catalog = new RemoteCatalog([
+    { id: 1, group_ids: [7, 17, 7], credentials: { plan_type: "plus", access_token: "private" } },
+    { id: 2, email: "same@example.com", groups: [{ id: 9, name: "内联组", notes: "private" }], schedulable: false },
+    { id: 3, email: "same@example.com", extra: { plan_type: "pro", token: "private" }, rate_limit_reset_at: future },
+  ], now, [{ id: 7, name: "一组 · #17", notes: "private" }]);
+  const report = catalog.report([local("same")]);
+  expect(report.matches[0].category).toBe("conflict");
+  expect(catalog.accounts).toMatchObject([
+    { id: 1, groupMemberships: [{ id: 7, label: "一组 · #17 #7" }, { id: 17, label: "#17" }], planType: "plus", healthCategory: "healthy" },
+    { id: 2, groupMemberships: [{ id: 9, label: "内联组 #9" }], healthCategory: "paused" },
+    { id: 3, groupMemberships: [], planType: "pro", healthCategory: "limited" },
+  ]);
+  expect(JSON.stringify(catalog.accounts)).not.toContain("private");
+});
+
+describe("check account identity", () => {
+  const credentials = {
+    email: "Owner@example.com", chatgpt_account_id: "workspace-private", chatgpt_user_id: "user-private",
+    organization_id: "organization-private", access_token: "access-private",
+    model_mapping: { "relay-private": "gpt-5.4", invalid: { secret: "secret-private" } },
+  };
+  const raw = { id: 42, name: "Selected", credentials, extra: { email: "owner@example.com", secret: "extra-private" } };
+  const connection = "https://relay.example|api_key|admin-private";
+
+  it("binds stable normalized identity, not mutable health, token or scheduling data", () => {
+    const identity = (row: RemoteOpenAIAccount, key = connection) =>
+      new RemoteCatalog([row], now, [], key).accounts[0].checkIdentity;
+    const initial = identity(raw);
+    expect(initial).toMatch(/^[A-Za-z0-9_-]{1,128}$/);
+    expect(identity({
+      ...raw, updated_at: future, status: "disabled", schedulable: false, group_ids: [9],
+      credentials: { ...credentials, email: " OWNER@example.com ", access_token: "refreshed", expires_at: future },
+      extra: { codex_5h_used_percent: 95 },
+    })).toBe(initial);
+    expect(identity(raw, "https://other.example|api_key|admin-private")).not.toBe(initial);
+    expect(identity(raw, "https://relay.example|bearer|admin-private")).not.toBe(initial);
+    expect(identity(raw, "https://relay.example|api_key|another-admin")).not.toBe(initial);
+    expect(identity({ ...raw, id: 43 })).not.toBe(initial);
+    expect(identity({ ...raw, name: "Replacement" })).not.toBe(initial);
+    expect(identity({ ...raw, created_at: future })).not.toBe(initial);
+    for (const key of ["email", "chatgpt_account_id", "chatgpt_user_id", "organization_id"]) {
+      expect(identity({ ...raw, extra: null, credentials: { ...credentials, [key]: "replacement" } })).not.toBe(initial);
+    }
+  });
+
+  it("keeps check metadata off every renderer projection and never caches raw credentials or extra", () => {
+    const catalog = new RemoteCatalog([raw, { ...raw, id: 43 }], now, [], connection);
+    const selected = catalog.getAccount(42)!;
+    expect(catalog.getAccount(999)).toBeUndefined();
+    expect(selected.workspace).toEqual({
+      chatgpt_account_id: "workspace-private", chatgpt_user_id: "user-private", organization_id: "organization-private",
+    });
+    expect(selected.modelMapping).toEqual(new Map([["relay-private", "gpt-5.4"]]));
+    expect(selected).not.toHaveProperty("credentials");
+    expect(selected).not.toHaveProperty("extra");
+    expect(JSON.stringify(selected)).not.toMatch(/access-private|extra-private|secret-private|admin-private/);
+    const conflict = catalog.report([local("owner")]);
+    const target = catalog.report([local("owner", { target_account_id: 42 })]);
+    for (const view of [
+      ...catalog.accounts, ...conflict.matches[0].conflictAccounts, target.matches[0].remoteAccount!, target.remoteOnly[0].account,
+    ]) {
+      expect(view.checkIdentity).toBe(catalog.getAccount(view.id)?.checkIdentity);
+      expect(view).not.toHaveProperty("modelMapping");
+      expect(view).not.toHaveProperty("workspace");
+      expect(JSON.stringify(view)).not.toContain("private");
+    }
+  });
+
+  it("retains disabled rows and marks only ambiguous owners and Spark shadows unavailable", () => {
+    const catalog = new RemoteCatalog([
+      { id: 1, status: "disabled", schedulable: false, parent_account_id: null, quota_dimension: "global" },
+      { id: 2, parent_account_id: 1, quota_dimension: "spark" },
+      { id: 3, parent_account_id: 1 },
+      { id: 4, quota_dimension: "spark" },
+      { id: 5, extra: { email: "a@example.com" }, credentials: { email: "b@example.com" } },
+      { id: 6, extra: { chatgpt_account_id: "different" }, credentials },
+    ], now);
+    expect(catalog.accounts.map((item) => item.id)).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(catalog.accounts[0].healthCategory).toBe("paused");
+    expect(catalog.getAccount(1)?.checkUnavailableReason).toBeUndefined();
+    for (const item of catalog.accounts) expect(item.checkIdentity).toBeTruthy();
+    for (const id of [2, 3, 4]) expect(catalog.getAccount(id)?.checkUnavailableReason).toMatch(/Spark.*主账号/);
+    expect(catalog.accounts[4].checkUnavailableReason).toMatch(/邮箱.*冲突/);
+    expect(catalog.accounts[5].checkUnavailableReason).toMatch(/工作区.*冲突/);
+  });
+});
+
 it("respects explicit targets and excludes ambiguous or mismatched accounts from suggested logins", () => {
   const catalog = new RemoteCatalog([
     { id: 1, extra: { email: "TARGET@example.com" } },

@@ -5,6 +5,7 @@ import type {
   RemoteHealthCategory,
   RemoteOnlyAccountItem,
 } from "@shared/remoteSync";
+import { HEALTH_FILTERS } from "@renderer/lib/remoteSync";
 import { RemoteAccountMetrics } from "./RemoteAccountMetrics";
 
 export interface RemoteOnlyAccountsDialogProps {
@@ -12,25 +13,19 @@ export interface RemoteOnlyAccountsDialogProps {
   baseUrl: string;
   syncedAt: string | null;
   items: RemoteOnlyAccountItem[];
+  degradedIds: ReadonlySet<number>;
   onClose: () => void;
   onCopyText: (text: string, label: string) => void;
 }
 
 type RemoteOnlyCategoryFilter = "all" | RemoteHealthCategory;
 
-const CATEGORY_FILTERS: Array<{ key: RemoteOnlyCategoryFilter; label: string }> = [
-  { key: "all", label: "全部" },
-  { key: "healthy", label: "已登录" },
-  { key: "error", label: "异常/过期" },
-  { key: "paused", label: "暂停/停用" },
-  { key: "limited", label: "限流/冷却" },
-];
-
 export function RemoteOnlyAccountsDialog({
   open,
   baseUrl,
   syncedAt,
   items,
+  degradedIds,
   onClose,
   onCopyText,
 }: RemoteOnlyAccountsDialogProps): JSX.Element | null {
@@ -86,13 +81,14 @@ export function RemoteOnlyAccountsDialog({
         item.health.detail,
         item.health.planType,
         item.health.groupLabel,
+        degradedIds.has(item.account.id) ? "降智" : "",
         errMsg,
       ]
         .join(" ")
         .toLowerCase();
       return hay.includes(q);
     });
-  }, [items, categoryFilter, query]);
+  }, [items, categoryFilter, query, degradedIds]);
 
   if (!open) return null;
 
@@ -155,7 +151,7 @@ export function RemoteOnlyAccountsDialog({
             </div>
 
             <div className="filter-pills" role="tablist" aria-label="仅中转站账号状态筛选">
-              {CATEGORY_FILTERS.map((tab) => (
+              {HEALTH_FILTERS.map((tab) => (
                 <button
                   key={tab.key}
                   type="button"
@@ -189,6 +185,7 @@ export function RemoteOnlyAccountsDialog({
                         <strong className="remote-only-item-name">{account.name}</strong>
                       )}
                       <span className={`pill pill-${health.tone}`}>{health.label}</span>
+                      {degradedIds.has(account.id) && <span className="pill pill-warning" title="本机手动标签">降智</span>}
                       {health.planType && <span className="meta-chip">{health.planType}</span>}
                     </div>
 

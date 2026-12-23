@@ -5,6 +5,7 @@ import {
   FolderOpen,
   LayoutDashboard,
   Lock,
+  ScanEye,
   SlidersHorizontal,
   UserPlus,
 } from "lucide-react";
@@ -66,6 +67,18 @@ export function Sidebar({
           <span className="nav-item-main">
             <UserPlus size={15} className="nav-icon" />
             <span>录入账号</span>
+          </span>
+        </button>
+
+        <button
+          type="button"
+          className={clsx("nav-item", activeView === "check" && "is-active")}
+          aria-current={activeView === "check" ? "page" : undefined}
+          onClick={() => onNavigate("check")}
+        >
+          <span className="nav-item-main">
+            <ScanEye size={15} className="nav-icon" />
+            <span>降智检测</span>
           </span>
         </button>
 

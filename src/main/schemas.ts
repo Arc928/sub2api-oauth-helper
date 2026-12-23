@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { normalizeBaseUrl } from "../shared/backupInspect";
+import { MODEL_ID, REASONING_EFFORTS } from "../shared/intelligenceCheck";
 import { DEFAULT_CONFIG } from "../shared/types";
 import { ValueError } from "./errors";
 
@@ -125,6 +126,15 @@ export const testConnectionSchema = z.object({
   api_key: trimmed.nullish(),
   resources: z.array(resource).min(1, "请至少选择一种资源").transform(unique)
     .default(["groups", "proxies", "openai_accounts"]),
+});
+
+export const checkTargetSchema = z.strictObject({
+  account_id: positiveId,
+  check_identity: nonempty.max(128, "检测账号标识无效"),
+});
+export const intelligenceCheckSchema = checkTargetSchema.extend({
+  model: trimmed.regex(MODEL_ID, "请输入有效的模型 ID"),
+  reasoning_effort: z.enum(REASONING_EFFORTS, { error: "不支持的思考程度" }),
 });
 
 export const controlSchema = z.enum(["skip", "retry-failed", "resume", "extend-wait", "show-browser"], {

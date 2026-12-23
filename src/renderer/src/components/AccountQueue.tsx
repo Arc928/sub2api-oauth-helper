@@ -50,6 +50,7 @@ export interface AccountQueueProps {
   elapsedSeconds: number;
   searchQuery: string;
   remoteSync: RemoteSyncSessionState;
+  degradedIds: ReadonlySet<number>;
   remoteFilter: RemoteStatusFilter;
   selectedIds: ReadonlySet<string>;
   reconcileMessages: ReadonlyMap<string, string>;
@@ -82,6 +83,7 @@ export function AccountQueue({
   elapsedSeconds,
   searchQuery,
   remoteSync,
+  degradedIds,
   remoteFilter,
   selectedIds,
   reconcileMessages,
@@ -119,7 +121,8 @@ export function AccountQueue({
       }
       if (!q) return true;
       const conflictTokens = remoteMatch
-        ? remoteMatch.conflictAccounts.map((acc) => `#${acc.id} ${acc.name ?? ""}`)
+        ? remoteMatch.conflictAccounts.map(({ id, name }) =>
+            `${degradedIds.has(id) ? "降智 " : ""}#${id} ${name ?? ""}`)
         : [];
       const hay = [
         entry.email,
@@ -131,13 +134,14 @@ export function AccountQueue({
           : "",
         remoteMatch?.remoteAccount?.name ?? "",
         remoteMatch?.remoteHealth?.groupLabel ?? "",
+        remoteMatch?.remoteHealth && remoteMatch.remoteAccountId && degradedIds.has(remoteMatch.remoteAccountId) ? "降智" : "",
         ...conflictTokens,
       ]
         .join(" ")
         .toLowerCase();
       return hay.includes(q);
     });
-  }, [accounts, remoteSyncComputation, remoteFilter, searchQuery]);
+  }, [accounts, remoteSyncComputation, remoteFilter, searchQuery, degradedIds]);
 
   const selectableNeedsLoginIds = useMemo(() => {
     if (!remoteSyncComputation) return [];
@@ -503,6 +507,7 @@ export function AccountQueue({
                   !pending && result?.stage === "written" && result.scheduling === "pending";
                 const rowActionDisabled = locked || Boolean(pending) || status === "reconcile_required";
                 const remoteMatch = remoteSyncComputation?.byEntryId.get(entry.id) ?? null;
+                const marked = remoteMatch?.remoteAccountId != null && degradedIds.has(remoteMatch.remoteAccountId);
 
                 return (
                   <tr
@@ -590,10 +595,20 @@ export function AccountQueue({
                               <span className={`pill pill-${remoteMatch.tone}`}>
                                 {remoteMatch.label}
                               </span>
-                              {remoteMatch.remoteAccountId !== null && (
+                              {remoteMatch.remoteAccountId !== null && (remoteMatch.remoteHealth || !marked) && (
                                 <span className="meta-chip mono">
                                   #{remoteMatch.remoteAccountId}
                                 </span>
+                              )}
+                              {remoteMatch.remoteHealth && marked && (
+                                <span className="pill pill-warning" title="本机手动标签">降智</span>
+                              )}
+                              {remoteMatch.category === "conflict" && remoteMatch.conflictAccounts.map(({ id }) =>
+                                degradedIds.has(id) && (
+                                  <span key={id} className="pill pill-warning" title="仅候选中转账号已标记，尚未确认与本地账号匹配">
+                                    候选 #{id} 已标降智
+                                  </span>
+                                ),
                               )}
                               {remoteMatch.remoteHealth?.planType && (
                                 <span className="meta-chip">

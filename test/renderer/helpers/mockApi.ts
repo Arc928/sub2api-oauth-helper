@@ -117,8 +117,9 @@ export function makeSyncSnapshot(
     if (match.needsLogin) summary.needsLoginCount++;
   }
   return {
-    base_url: "https://sub2api.example.com", synced_at: "2026-12-10 20:00:00", accounts: [],
-    ...snapshot, report: { matches, remoteOnly, summary },
+    base_url: "https://sub2api.example.com", synced_at: "2026-12-10 20:00:00", ...snapshot,
+    accounts: (snapshot.accounts ?? []).map((account) => ({ checkIdentity: `test-${account.id}`, ...account })),
+    report: { matches, remoteOnly, summary },
   };
 }
 
@@ -199,6 +200,9 @@ export function createMockApi(initialState?: Partial<AppStateResponse>): MockApi
     })),
     syncRemoteOpenAIAccounts: vi.fn(async () => makeSyncSnapshot({ base_url: state.config.base_url })),
     getCachedRemoteSync: vi.fn(async () => null),
+    listCheckModels: vi.fn<OAuthHelperApi["listCheckModels"]>(),
+    runIntelligenceCheck: vi.fn<OAuthHelperApi["runIntelligenceCheck"]>(),
+    cancelIntelligenceCheck: vi.fn(async () => ({ ok: true as const })),
     createAccount: vi.fn(async (payload) => ({
       account: makeAccount({
         id: "new-1",

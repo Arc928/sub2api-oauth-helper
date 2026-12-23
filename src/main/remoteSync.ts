@@ -1,5 +1,7 @@
+import { createHmac, randomBytes } from "node:crypto";
 import { isPlainObject } from "../shared/backupInspect";
 import { emailKey, extractRemoteAccountEmails, getRemoteAccountDisplayEmail, hasEmailMismatch } from "../shared/accountIdentity";
+import { MODEL_ID } from "../shared/intelligenceCheck";
 import type { AccountIdentity, RemoteGroup, RemoteOpenAIAccount } from "../shared/types";
 import type {
   LocalAccountRemoteMatch, RemoteAccountHealth, RemoteAccountView, RemoteHealthCategory,
@@ -38,14 +40,17 @@ function parseTimestampMs(value: unknown): number | null {
   return null;
 }
 
-function remoteGroupLabel(account: RemoteOpenAIAccount, names?: ReadonlyMap<number, string>): string {
+function remoteGroups(account: RemoteOpenAIAccount, names?: ReadonlyMap<number, string>) {
   const inline = Array.isArray(account.groups) ? account.groups : [];
-  const ids = account.group_ids?.length ? account.group_ids : inline.map((group) => group.id);
-  if (!Array.isArray(ids) || !ids.length) return "未分组";
-  return ids.map((id) => {
+  const ids = Array.isArray(account.group_ids) && account.group_ids.length
+    ? account.group_ids : inline.map((group) => group.id);
+  const groups: { id: number; label: string }[] = [];
+  for (const id of new Set(ids)) {
+    if (!Number.isSafeInteger(id) || id <= 0) continue;
     const name = names?.get(id) || inline.find((group) => group.id === id)?.name;
-    return name ? `${name} #${id}` : `#${id}`;
-  }).join(" · ");
+    groups.push({ id, label: name ? `${name} #${id}` : `#${id}` });
+  }
+  return groups;
 }
 
 function timestampLabel(value: unknown): string {
@@ -88,17 +93,15 @@ function remoteUsage(account: RemoteOpenAIAccount, nowMs: number) {
 export function classifyRemoteAccount(
   account: RemoteOpenAIAccount,
   nowMs = Date.now(),
-  groupNames?: ReadonlyMap<number, string>,
+  groups = remoteGroups(account),
 ): RemoteAccountHealth {
   const status = typeof account.status === "string" ? account.status.trim().toLowerCase() : "";
   const errorMessage =
     typeof account.error_message === "string" ? account.error_message.trim() : "";
   const displayEmail = getRemoteAccountDisplayEmail(account);
   const credentials = isPlainObject(account.credentials) ? account.credentials : null;
-  const planType =
-    credentials && typeof credentials.plan_type === "string"
-      ? credentials.plan_type.trim()
-      : "";
+  const planType = (typeof credentials?.plan_type === "string" && credentials.plan_type.trim()) ||
+    (typeof account.extra?.plan_type === "string" ? account.extra.plan_type.trim() : "");
   const tokenExpiresMs = credentials ? parseTimestampMs(credentials.expires_at) : null;
   const tokenExpiresAt = tokenExpiresMs !== null ? formatLocalDateTime(tokenExpiresMs) : "";
   const lastUsedMs = parseTimestampMs(account.last_used_at);
@@ -113,7 +116,7 @@ export function classifyRemoteAccount(
   const formattedExpiry = accountExpiresMs !== null ? formatLocalDateTime(accountExpiresMs) : "";
 
   const base = {
-    groupLabel: remoteGroupLabel(account, groupNames),
+    groupLabel: groups.map((group) => group.label).join(" · ") || "未分组",
     ...remoteUsage(account, nowMs),
     displayEmail,
     planType,
@@ -242,10 +245,62 @@ const REMOTE_ONLY_SEVERITY_ORDER: Record<RemoteHealthCategory, number> = {
   healthy: 3,
 };
 
+// A check is valid only in this process, for this relay and this account owner.
+const checkBindingKey = randomBytes(32);
+export const CHECK_SHADOW_REASON = "Spark 影子账号没有独立的检测凭据，请选择对应的主账号。";
+
+// Main-only fields. Neither a sync report nor the account picker receives them.
+export interface CheckAccount extends RemoteAccountView {
+  workspace?: Readonly<Record<string, string>>;
+  modelMapping?: ReadonlyMap<string, string>;
+}
+
+export function inspectCheckIdentity(account: RemoteOpenAIAccount, emails: ReadonlySet<string>) {
+  const shadow = account.parent_account_id != null ||
+    (typeof account.quota_dimension === "string" && account.quota_dimension.trim().toLowerCase() === "spark");
+  let checkUnavailableReason = shadow ? CHECK_SHADOW_REASON
+    : emails.size > 1 ? "账号的邮箱信息冲突，请核对后重新同步。" : undefined;
+  const workspace: Record<string, string> = {};
+  const sources = [account.credentials, account.extra, account];
+  for (const key of ["chatgpt_account_id", "chatgpt_user_id", "organization_id"]) {
+    for (const source of sources) {
+      const value = source?.[key];
+      const id = typeof value === "string" ? value.trim() : "";
+      if (!id) continue;
+      if (workspace[key] && workspace[key] !== id) {
+        checkUnavailableReason ??= "账号的用户或工作区身份冲突，请核对后重新同步。";
+      } else workspace[key] = id;
+    }
+  }
+  return { workspace, checkUnavailableReason };
+}
+
+function checkModelMapping(account: RemoteOpenAIAccount): CheckAccount["modelMapping"] {
+  const raw = account.credentials?.model_mapping;
+  if (!isPlainObject(raw)) return;
+  // Sub2API's passthrough picker keeps native names even when filtering is on.
+  const extra = account.extra;
+  const passthrough = typeof extra?.openai_passthrough === "boolean"
+    ? extra.openai_passthrough : extra?.openai_oauth_passthrough === true;
+  if (passthrough) return;
+  const entries = Object.entries(raw);
+  if (!entries.length) return;
+  const mapping = new Map<string, string>();
+  for (const [alias, target] of entries) {
+    if (alias.includes("*") || typeof target !== "string") continue;
+    const id = target.trim();
+    if (MODEL_ID.test(id)) mapping.set(alias, id);
+  }
+  // An active but wildcard-only mapping is not the same as no mapping.
+  return mapping;
+}
+
 interface CatalogItem {
   account: RemoteAccountView;
   emails: ReadonlySet<string>;
   health: RemoteAccountHealth;
+  workspace: Readonly<Record<string, string>>;
+  modelMapping?: CheckAccount["modelMapping"];
 }
 
 // Cache only the read model and matching keys, never the raw API payload.
@@ -254,18 +309,27 @@ export class RemoteCatalog {
   private readonly byId = new Map<number, CatalogItem>();
   private readonly byEmail = new Map<string, CatalogItem[]>();
 
-  constructor(remote: readonly RemoteOpenAIAccount[], nowMs: number, groups?: readonly RemoteGroup[]) {
+  constructor(remote: readonly RemoteOpenAIAccount[], nowMs: number, groups?: readonly RemoteGroup[], connectionKey = "") {
+    const relayKey = createHmac("sha256", checkBindingKey).update(connectionKey).digest();
     const names = new Map<number, string>();
     for (const group of groups ?? []) {
       if (typeof group.name === "string" && group.name.trim()) names.set(group.id, group.name.trim());
     }
     for (const raw of remote) {
-      const health = classifyRemoteAccount(raw, nowMs, names);
+      const groupMemberships = remoteGroups(raw, names);
+      const health = classifyRemoteAccount(raw, nowMs, groupMemberships);
       const { id, name, status, error_message, schedulable, concurrency, current_concurrency, priority } = raw;
-      const account = {
+      const emails = extractRemoteAccountEmails(raw);
+      const { workspace, checkUnavailableReason } = inspectCheckIdentity(raw, emails);
+      const checkIdentity = createHmac("sha256", relayKey).update(JSON.stringify([
+        id, name, raw.platform, raw.type, raw.created_at, [...emails].sort(), workspace,
+        raw.parent_account_id, raw.parent_chatgpt_account_id, checkUnavailableReason,
+      ])).digest("base64url");
+      const account: RemoteAccountView = {
         id, name, email: health.displayEmail, status, error_message, schedulable, concurrency, current_concurrency, priority,
+        groupMemberships, healthCategory: health.category, planType: health.planType, checkIdentity, checkUnavailableReason,
       };
-      const item = { account, health, emails: extractRemoteAccountEmails(raw) };
+      const item = { account, health, emails, workspace, modelMapping: checkModelMapping(raw) };
       this.accounts.push(account);
       this.byId.set(id, item);
       for (const key of item.emails) {
@@ -274,6 +338,11 @@ export class RemoteCatalog {
         else this.byEmail.set(key, [item]);
       }
     }
+  }
+
+  getAccount(id: number): CheckAccount | undefined {
+    const item = this.byId.get(id);
+    return item && { ...item.account, workspace: item.workspace, modelMapping: item.modelMapping };
   }
 
   private match(entry: AccountIdentity, referenced: Set<number>): LocalAccountRemoteMatch {

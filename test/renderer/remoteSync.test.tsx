@@ -266,6 +266,80 @@ describe("Remote OpenAI OAuth status sync integration", () => {
     });
   });
 
+  it("distinguishes marked conflict candidates from confirmed and remote-only labels in workbench searches", async () => {
+    const user = userEvent.setup();
+    const local = [
+      makeAccount({ id: "one", email: "one@example.com" }),
+      makeAccount({ id: "two", email: "two@example.com" }),
+      makeAccount({ id: "ambiguous", email: "ambiguous@example.com" }),
+      makeAccount({ id: "mismatch", email: "mismatch@example.com", target_account_id: 18 }),
+    ];
+    const { api } = createMockApi({ accounts: local });
+    const accounts = [11, 12, 13, 14, 15, 16, 17, 18].map((id) => ({ id, name: `Remote ${id}` }));
+    const target = accounts[7];
+    api.syncRemoteOpenAIAccounts.mockResolvedValue(makeSyncSnapshot({
+      accounts,
+      matches: [
+        linked("one", accounts[0]), linked("two", accounts[1]),
+        {
+          ...missing("ambiguous"), category: "conflict", matchKind: "ambiguous", label: "多账号冲突",
+          tone: "warning", conflictAccounts: accounts.slice(4, 7), needsLogin: false,
+        },
+        {
+          ...missing("mismatch"), category: "conflict", matchKind: "email_mismatch", label: "邮箱不符",
+          tone: "warning", remoteAccount: target, remoteAccountId: target.id, conflictAccounts: [target], needsLogin: false,
+        },
+      ],
+      remoteOnly: accounts.slice(2, 4).map((account) => ({ account, health: health() })),
+    }));
+    api.listCheckModels.mockResolvedValue(["gpt-5.4"]);
+    api.runIntelligenceCheck.mockResolvedValue({ text: "模型回复", model: "gpt-5.4", reasoning_effort: "high", incomplete: false });
+    const { unmount } = render(<App api={api} initialView="check" />);
+    try {
+      await screen.findByRole("option", { name: /Remote 11/ });
+      await user.click(screen.getByRole("button", { name: "批量选择" }));
+      await user.click(screen.getByRole("checkbox", { name: /全选筛选结果/ }));
+      await user.click(screen.getByRole("button", { name: "确认选择" }));
+      await user.click(screen.getByRole("button", { name: /开始批量检测/ }));
+      for (const id of [11, 13, 15, 17, 18]) {
+        await user.click(await screen.findByRole("button", { name: `标记账号 #${id} 为降智` }));
+      }
+      await user.click(screen.getByRole("button", { name: /工作台/ }));
+      const search = await screen.findByLabelText("筛选账号");
+      await user.type(search, "降智");
+      const table = screen.getByRole("table");
+      expect(within(table).getByText("降智").closest("tr")).toHaveTextContent("one@example.com");
+      expect(table).not.toHaveTextContent("two@example.com");
+      const ambiguous = within(table).getByText("ambiguous@example.com").closest("tr")!;
+      expect(ambiguous).toHaveTextContent("候选 #15 已标降智");
+      expect(ambiguous).toHaveTextContent("候选 #17 已标降智");
+      expect(ambiguous).not.toHaveTextContent("候选 #16");
+      const mismatch = within(table).getByText("mismatch@example.com").closest("tr")!;
+      expect(mismatch).toHaveTextContent("邮箱不符");
+      expect(mismatch).toHaveTextContent("候选 #18 已标降智");
+
+      await user.type(search, " #17");
+      expect(table).toHaveTextContent("ambiguous@example.com");
+      expect(table).not.toHaveTextContent("mismatch@example.com");
+      fireEvent.change(search, { target: { value: "降智 #16" } });
+      expect(table).toHaveTextContent("没有匹配的账号");
+      fireEvent.change(search, { target: { value: "#16" } });
+      expect(table).toHaveTextContent("ambiguous@example.com");
+      fireEvent.change(search, { target: { value: "降智 #18" } });
+      expect(table).toHaveTextContent("mismatch@example.com");
+      expect(table).not.toHaveTextContent("ambiguous@example.com");
+      await user.click(screen.getByTestId("btn-view-remote-only"));
+      await user.type(screen.getByLabelText("筛选仅中转站账号"), "降智");
+      const list = screen.getByRole("list", { name: "仅中转站账号列表" });
+      expect(list).toHaveTextContent("降智");
+      expect(list).toHaveTextContent("Remote 13");
+      expect(list).not.toHaveTextContent("Remote 14");
+    } finally {
+      unmount();
+      window.localStorage.clear();
+    }
+  });
+
   it("filters and copies remote-only accounts without rendering untrusted HTML", async () => {
     const user = userEvent.setup();
     const { api } = createMockApi({

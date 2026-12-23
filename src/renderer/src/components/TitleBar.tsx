@@ -4,12 +4,13 @@ import { Activity, FolderOpen, Moon, ShieldCheck, Sun } from "lucide-react";
 import type { AppMeta, JobStatus } from "@shared/types";
 import type { AppTheme } from "@renderer/lib/theme";
 
-export type NavView = "workbench" | "entry" | "settings" | "backup";
+export type NavView = "workbench" | "entry" | "check" | "settings" | "backup";
 export type ConnectionPillState = "idle" | "connected" | "partial" | "error";
 
 const VIEW_TITLES: Record<NavView, string> = {
   workbench: "工作台",
   entry: "录入账号",
+  check: "降智检测",
   settings: "连接与策略",
   backup: "配置与备份",
 };

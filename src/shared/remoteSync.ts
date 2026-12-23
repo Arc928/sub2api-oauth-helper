@@ -9,6 +9,12 @@ export interface RemoteAccountView {
   concurrency?: number;
   current_concurrency?: number;
   priority?: number;
+  groupMemberships?: { id: number; label: string }[];
+  healthCategory?: RemoteHealthCategory;
+  planType?: string;
+  // Main-issued binding for this relay and account, never a credential.
+  checkIdentity?: string;
+  checkUnavailableReason?: string;
 }
 
 type RemoteTone = "neutral" | "success" | "warning" | "danger";

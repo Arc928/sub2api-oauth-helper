@@ -7,7 +7,9 @@ import type {
   SyncOpenAIAccountsResponse, TestConnectionResponse,
 } from "../shared/types";
 import { getConnectionSignature } from "../shared/connection";
-import { RemoteCatalog } from "./remoteSync";
+import { MAX_CHECK_CONCURRENCY, type IntelligenceCheckTarget } from "../shared/intelligenceCheck";
+import { runIntelligenceCheck } from "./intelligenceCheck";
+import { RemoteCatalog, type CheckAccount } from "./remoteSync";
 import { raceWithAbort } from "./abortUtils";
 import { ConflictError, MissingEntryError, ValueError } from "./errors";
 import type { OAuthJobManager } from "./oauthRunner";
@@ -31,6 +33,7 @@ interface ServiceDependencies {
   now?: () => Date;
   connectionTimeoutMs?: number;
   syncTimeoutMs?: number;
+  rendererSignal?: () => AbortSignal;
   clientFactory?: (config: Sub2APIConfig) => ConnectionClient;
   dialog: {
     showSaveDialog(options: SaveDialogOptions): Promise<{ canceled: boolean; filePath?: string }>;
@@ -97,13 +100,19 @@ export function createServiceHandlers(deps: ServiceDependencies) {
   let tested: Snapshot | undefined;
   let testedGroups: { key: string; groups: RemoteGroup[] } | undefined;
   let generation = 0;
+  const activeChecks = new Map<number, AbortController>();
+
+  function cancelChecks() {
+    for (const controller of activeChecks.values()) controller.abort();
+  }
 
   function snapshot(config: Sub2APIConfig, items: RemoteOpenAIAccount[], groups?: RemoteGroup[]): Snapshot {
     const time = now();
+    const key = getConnectionSignature(config);
     return {
-      key: getConnectionSignature(config),
+      key,
       syncedAt: localTimestamp(time).slice(0, 19).replace("T", " "),
-      catalog: new RemoteCatalog(items, time.getTime(), groups),
+      catalog: new RemoteCatalog(items, time.getTime(), groups, key),
     };
   }
 
@@ -117,10 +126,73 @@ export function createServiceHandlers(deps: ServiceDependencies) {
   }
 
   function resetCatalogs() {
+    cancelChecks();
     generation++;
     active = undefined;
     tested = undefined;
     testedGroups = undefined;
+  }
+
+  async function withCheckAccount<T>(
+    target: IntelligenceCheckTarget, signal: AbortSignal,
+    run: (client: Sub2APIClient, account: CheckAccount) => Promise<T>,
+  ): Promise<T> {
+    const { config, account } = await store.run(() => {
+      signal.throwIfAborted();
+      store.requireWritable();
+      const config = store.getConfig();
+      const account = active?.key === getConnectionSignature(config)
+        ? active.catalog.getAccount(target.account_id) : undefined;
+      if (!account) throw new ConflictError("请先同步当前中转站账号，再选择检测账号。");
+      if (account.checkUnavailableReason) throw new ConflictError(account.checkUnavailableReason);
+      if (account.checkIdentity !== target.check_identity) {
+        throw new ConflictError("中转站或账号身份已变化，请重新同步并选择检测账号。");
+      }
+      return { config, account };
+    });
+    signal.throwIfAborted();
+    const client = new Sub2APIClient(config);
+    try {
+      return await run(client, account);
+    } finally {
+      await client.close();
+    }
+  }
+
+  async function listCheckModels(payload: unknown) {
+    const target = validate(schemas.checkTargetSchema, payload);
+    const deadline = AbortSignal.timeout(20_000);
+    const owner = deps.rendererSignal?.();
+    const signal = owner ? AbortSignal.any([owner, deadline]) : deadline;
+    try {
+      return await withCheckAccount(target, signal, (client, account) => client.listCheckModels(account, signal));
+    } catch (error) {
+      if (deadline.aborted) throw new Sub2APIError("获取账号模型列表超时，请重新同步后再试。", 504);
+      throw error;
+    }
+  }
+
+  async function checkAccount(payload: unknown) {
+    const request = validate(schemas.intelligenceCheckSchema, payload);
+    if (activeChecks.has(request.account_id)) throw new ConflictError("该账号正在检测，请勿重复提交。");
+    if (activeChecks.size >= MAX_CHECK_CONCURRENCY) {
+      throw new ConflictError(`最多同时检测 ${MAX_CHECK_CONCURRENCY} 个账号。`);
+    }
+    const controller = new AbortController();
+    activeChecks.set(request.account_id, controller);
+    const owner = deps.rendererSignal?.();
+    const deadline = AbortSignal.timeout(10 * 60_000);
+    const signal = AbortSignal.any(owner ? [controller.signal, owner, deadline] : [controller.signal, deadline]);
+    try {
+      return await withCheckAccount(request, signal, (client, account) =>
+        runIntelligenceCheck(client, account, request, signal));
+    } catch (error) {
+      if (controller.signal.aborted || owner?.aborted) return null;
+      if (signal.aborted) throw new Sub2APIError("检测超时，请稍后重试。", 504);
+      throw error;
+    } finally {
+      activeChecks.delete(request.account_id);
+    }
   }
 
   async function testConnection(payload: unknown): Promise<TestConnectionResponse> {
@@ -293,7 +365,7 @@ export function createServiceHandlers(deps: ServiceDependencies) {
         request.backup, request.strategy, request.preview, request.restore_config,
         new Set(Object.keys(runner.getStatus().pending_saves)), request.import_accounts, request.keep_existing_api_key_if_empty,
       ));
-      if (!result.preview && result.config_summary.connection_changed) resetCatalogs();
+      if (!result.preview && result.will_restore_config && result.config_summary.connection_changed) resetCatalogs();
       return result;
     }),
     [IPC_CHANNELS.CONFIG_UPDATE]: wrap(async (payload) => {
@@ -301,6 +373,7 @@ export function createServiceHandlers(deps: ServiceDependencies) {
       const config = await store.updateConfig(validate(schemas.configSchema, payload));
       const key = getConnectionSignature(config);
       if (previous !== key) {
+        cancelChecks();
         generation++;
         active = tested?.key === key ? tested : undefined;
       }
@@ -312,6 +385,12 @@ export function createServiceHandlers(deps: ServiceDependencies) {
       const saved = store.getConfig();
       return active && active.key === getConnectionSignature(saved) ? report(saved.base_url, active) : null;
     })),
+    [IPC_CHANNELS.CHECK_MODELS]: wrap(listCheckModels),
+    [IPC_CHANNELS.CHECK_RUN]: wrap(checkAccount),
+    [IPC_CHANNELS.CHECK_CANCEL]: wrap(() => {
+      cancelChecks();
+      return { ok: true as const };
+    }),
     [IPC_CHANNELS.ACCOUNTS_CREATE]: wrap(async (payload) => ({
       account: serialize(await store.addAccount(validate(schemas.accountCreateSchema, payload))),
     })),

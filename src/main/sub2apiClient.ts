@@ -2,7 +2,9 @@ import { Agent, request } from "undici";
 import { isPlainObject, normalizeBaseUrl } from "../shared/backupInspect";
 import type { AuthMode, RemoteGroup, RemoteOpenAIAccount, RemoteProxy, Sub2APIConfig } from "../shared/types";
 import { sleepAbortable } from "./abortUtils";
-import { emailKey, extractRemoteAccountEmails } from "../shared/accountIdentity";
+import { emailKey, extractRemoteAccountEmails, hasEmailMismatch } from "../shared/accountIdentity";
+import { MODEL_ID } from "../shared/intelligenceCheck";
+import { CHECK_SHADOW_REASON, inspectCheckIdentity, type CheckAccount } from "./remoteSync";
 
 export const OAUTH_OPERATION_KEY = "oauth_helper_operation_id";
 type JsonObject = Record<string, unknown>;
@@ -77,6 +79,25 @@ function networkProperties(error: unknown): { code: string; phase: string; name:
 
 function isPositiveId(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+function requireCheckAccount(account: CheckAccount) {
+  if (!isPositiveId(account.id)) throw new Sub2APIError("检测账号 ID 无效。");
+  if (account.checkUnavailableReason) throw new Sub2APIError(account.checkUnavailableReason);
+}
+
+// Discovery is conservative: unfamiliar IDs can still be entered manually.
+// The relay's fallback catalog also advertises two shorthands for native IDs.
+const nativeTextModel = /^(?:gpt-\d+(?:\.\d+|o)?(?:-(?:astra|sol|terra|luna|mini|nano|pro|codex(?:-spark|-max|-mini)?))?|o\d+(?:-mini|-pro)?|codex-auto-review)(?:-\d{4}-\d{2}-\d{2})?$/;
+
+function checkModelId(id: string, mapping: CheckAccount["modelMapping"]): string | undefined {
+  // The picker projects public keys. An unmatched key under an active mapping
+  // may be a wildcard projection; never submit it as though it were native.
+  const target = mapping ? mapping.get(id) : id;
+  if (!target || !MODEL_ID.test(target) || !nativeTextModel.test(target)) return;
+  if (target === "gpt-6") return "gpt-6-astra";
+  if (target === "gpt-5.6") return "gpt-5.6-sol";
+  return target;
 }
 
 function unwrap(response: HttpResponse): unknown {
@@ -308,6 +329,75 @@ export class Sub2APIClient {
       throw new Sub2APIError("目标 #" + accountId + " 的 ID、平台或类型不符，需要 OpenAI OAuth 账号。");
     }
     return data as RemoteOpenAIAccount;
+  }
+
+  async listCheckModels(account: CheckAccount, signal: AbortSignal): Promise<string[]> {
+    requireCheckAccount(account);
+    const data = await this.request("GET", `/api/v1/admin/accounts/${account.id}/models`, { signal });
+    if (!Array.isArray(data)) throw new Sub2APIError("中转站未返回有效的模型列表。");
+    const models = new Set<string>();
+    for (const item of data) {
+      const id = isPlainObject(item) ? item.id : item;
+      if (typeof id !== "string") continue;
+      const native = checkModelId(id, account.modelMapping);
+      if (native) models.add(native);
+    }
+    return [...models];
+  }
+
+  async getCheckSession(account: CheckAccount, signal: AbortSignal) {
+    requireCheckAccount(account);
+    const url = new URL(this.baseUrl);
+    if (url.protocol !== "https:" && !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) {
+      throw new Sub2APIError("读取检测凭据需要 HTTPS 或本机回环地址。");
+    }
+    // The account detail endpoint redacts access tokens. Scope the administrator
+    // export to one synced ID; never request proxy credentials or cache the export.
+    let data: unknown;
+    try {
+      data = await this.request("GET", "/api/v1/admin/accounts/data", {
+        params: { ids: account.id, include_proxies: "false" }, retryOnRead: false, signal,
+      });
+    } catch (error) {
+      signal.throwIfAborted();
+      if (!(error instanceof Sub2APIError)) throw error;
+      const status = error.statusCode;
+      const hint = status === 401 || status === 403 ? "请检查管理员导出权限及二次验证状态。" : "请检查中转站连接与版本。";
+      throw new Sub2APIError(`无法读取所选账号的检测凭据。${hint}`, status);
+    }
+    if (isPlainObject(data) && isPositiveId(data.skipped_shadows)) throw new Sub2APIError(CHECK_SHADOW_REASON);
+    const accounts = isPlainObject(data) ? data.accounts : null;
+    const item: unknown = Array.isArray(accounts) && accounts.length === 1 ? accounts[0] : null;
+    // Official exports omit the numeric ID. Require every known identity field
+    // to agree, including sources hidden by the display email's precedence.
+    const mismatch = "中转站未返回唯一匹配的 OpenAI OAuth 账号，请重新同步后再试。";
+    if (!isPlainObject(item) || item.platform !== "openai" || item.type !== "oauth" ||
+        (item.id !== undefined && item.id !== account.id)) throw new Sub2APIError(mismatch);
+    const remote = item as RemoteOpenAIAccount;
+    const emails = extractRemoteAccountEmails(remote);
+    const { checkUnavailableReason } = inspectCheckIdentity(remote, emails);
+    if (checkUnavailableReason) throw new Sub2APIError(checkUnavailableReason);
+    if ((account.name !== undefined && item.name !== account.name) ||
+        (account.email && (!emails.size || hasEmailMismatch(emails, emailKey(account.email))))) {
+      throw new Sub2APIError(mismatch);
+    }
+    // An extra field can expose a conflict, but cannot stand in for a missing
+    // credential identity or provide the session's ChatGPT-Account-ID header.
+    const credentials = isPlainObject(item.credentials) ? item.credentials : {};
+    if (account.workspace && Object.entries(account.workspace).some(([key, value]) => {
+      const actual = credentials[key];
+      return typeof actual !== "string" || actual.trim() !== value;
+    })) {
+      throw new Sub2APIError("导出账号的用户或工作区身份不符或缺失，请重新同步后再试。");
+    }
+    const token = credentials.access_token;
+    if (typeof token !== "string" || !token.trim()) {
+      throw new Sub2APIError("该账号没有可用的 OAuth 访问令牌，请重新登录后再试。");
+    }
+    return {
+      accessToken: token.trim(),
+      chatgptAccountId: typeof credentials.chatgpt_account_id === "string" ? credentials.chatgpt_account_id.trim() : "",
+    };
   }
 
   async deleteOpenAIAccount(accountId: number, signal?: AbortSignal): Promise<boolean> {
